@@ -23,8 +23,8 @@ INTENT_PROFILES: Dict[str, Dict[str, Any]] = {
     },
     "graphics": {
         "required": ["meminfo"],
-        "supporting": ["gfxinfo", "dmabuf", "smaps", "device_context", "analysis_report"],
-        "any_of": [["gfxinfo", "dmabuf", "smaps"]],
+        "supporting": ["gfxinfo", "dmabuf", "process_dmabuf", "smaps", "device_context", "analysis_report"],
+        "any_of": [["gfxinfo", "dmabuf", "process_dmabuf", "smaps"]],
     },
     "system-pressure": {
         "required": ["proc_meminfo"],
@@ -146,7 +146,16 @@ COLLECTION_GUIDANCE: Dict[str, Dict[str, Any]] = {
         "prerequisites_en": ["The target app has exercised the scenario"],
         "perturbation": "low",
     },
+    "process_dmabuf": {
+        "command": "adb shell dmabuf_dump <pid> > process_dmabuf.txt",
+        "reason_zh": "按 PID 统计可见共享缓冲区引用；独占所有权需要额外证据。",
+        "reason_en": "Shows buffer references visible for one PID. Ownership requires additional evidence.",
+        "prerequisites_zh": ["设备提供 dmabuf_dump 且能读取目标 PID"],
+        "prerequisites_en": ["dmabuf_dump and permission to inspect the target PID"],
+        "perturbation": "low",
+    },
     "dmabuf": {
+        "alternatives": ["adb shell dmabuf_dump -b > dmabuf_debug.txt"],
         "command": "adb shell cat /sys/kernel/debug/dma_buf/bufinfo > dmabuf_debug.txt",
         "reason_zh": "跨进程图形/共享缓冲需要 DMA-BUF owner 证据，meminfo 分类可能重复或只展示局部。",
         "reason_en": "Cross-process graphics and shared buffers need DMA-BUF ownership evidence; meminfo may be partial or overlapping.",

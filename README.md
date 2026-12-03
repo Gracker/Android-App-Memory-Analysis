@@ -13,7 +13,7 @@ A comprehensive toolkit for Android application memory analysis, featuring **one
 | **Live Dump** | One-click dump all memory data from connected device | Partial (see below) |
 | **Panorama Analysis** | Multi-source correlation (meminfo + gfxinfo + hprof + smaps) | No |
 | **HPROF Analysis** | Java heap analysis, leak detection, large object tracking | No |
-| **SMAPS Analysis** | Native memory mapping, detailed memory classification | Yes |
+| **SMAPS Analysis** | Native memory mapping, detailed memory classification | Capture depends on access |
 | **Meminfo Analysis** | Parse `dumpsys meminfo` including Native Allocations | No |
 | **Gfxinfo Analysis** | Parse `dumpsys gfxinfo` for GPU/Graphics stats | No |
 
@@ -24,7 +24,7 @@ A comprehensive toolkit for Android application memory analysis, featuring **one
 | dumpsys meminfo | ✅ Full data | ✅ Full data |
 | dumpsys gfxinfo | ✅ Full data | ✅ Full data |
 | hprof dump | ⚠️ Debuggable apps only | ✅ All apps |
-| smaps | ❌ Permission denied | ✅ Full data |
+| smaps | Debuggable process via run-as, subject to device policy | ✅ Full data |
 
 ## Quick Start
 
@@ -40,13 +40,14 @@ A comprehensive toolkit for Android application memory analysis, featuring **one
 - The toolkit supports Android 4.0 through Android 17+ input formats; parsing logic includes newer allocator and mapping names such as Scudo, GWP-ASan, DMA-BUF, stack/TLS, and JIT caches.
 - Panorama analysis now treats `dumpsys meminfo` as the primary row ledger and attaches same-category `smaps` PSS/SwapPSS and mapping evidence to every comparable row. Memtrack rows remain explicitly non-comparable, while smaps-only input still reports native allocator, graphics, DMA-BUF, code, stack, and top mappings.
 - Android 17 app memory limits are an Android 17 all-app runtime behavior on supported devices. Live dump now archives `exit_info.txt`, `memory_limiter_status.txt`, package UID, process lists, Android release/sdk, build fingerprint, and page size before requiring PID-dependent artifacts.
-- For `smaps` collection, use fallback order for better device compatibility:
-  1) `adb shell cat /proc/<pid>/smaps`
-  2) `adb shell su -c "cat /proc/<pid>/smaps"`
-  3) `adb shell su 0 cat /proc/<pid>/smaps`
+- Live capture tries run-as for a debuggable app, shell access and available su variants.
 - `pidof` is preferred for PID lookup, and `ps -A` parsing is used as fallback.
 - See [Android 17 / API 37 Adaptation Review](./docs/en/android_17_adaptation_review.md) for the Android 17 build, memory-limiter, runtime, and evidence checklist.
 - See [Android 16 / API 36 Adaptation Review](./docs/en/android_16_adaptation_review.md) for the Android 16 and 16 KB page-size baseline.
+
+### DMA-BUF, GPU and process pages
+
+Use `live --serial SERIAL --package PACKAGE --pid PID` when several devices or Android profiles are active. A named child process can be selected as `PACKAGE:process`. Panorama discovers `process_dmabuf.txt` and `dmabuf_debug.txt` separately, or accepts `--process-dmabuf` and `-D`. The first gives buffer references visible to the selected PID. The second describes system exporters. HWUI GPU usage, gralloc imports and allocator estimates each have their own fields. smaps page metrics include the VMA coverage for each field. Directory-based `diff` compares the measurements present on both sides.
 
 ### Installation
 
@@ -183,12 +184,7 @@ Row interpretation:
   GPU Cache:             15.34 MB
   GraphicBuffer:         12.45 MB
 
-📈 Native Memory Tracking:
-------------------------------
-  Tracked Native:        28.45 MB (83.2%)
-  Untracked Native:       5.76 MB (16.8%)
-
-  ⚠️ Warning: Significant untracked Native memory detected
+Native Heap PSS and listed allocation sizes are shown independently.
 
 🎨 UI Resources:
 ------------------------------
@@ -203,7 +199,7 @@ Row interpretation:
 1. **meminfo-first row ledger**: Preserves every familiar meminfo category and field
 2. **smaps row supplements**: Adds category PSS/SwapPSS, allocator subtypes, mappings, and explicit reconciliation
 3. **Bitmap Correlation**: Links Java Bitmap objects to Native pixel memory
-4. **Native Memory Tracking**: Identifies tracked vs untracked Native allocations
+4. **Native Memory Tracking**: Reports allocator PSS alongside listed Native Allocations
 5. **GPU Memory Analysis**: GraphicBuffer and GPU cache usage
 6. **UI Resource Counting**: View hierarchy and Activity leak detection
 7. **Anomaly Detection**: Automatic warnings for potential issues

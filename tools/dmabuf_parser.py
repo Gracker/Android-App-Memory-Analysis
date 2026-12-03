@@ -20,7 +20,7 @@ from typing import Dict, List, Optional, Tuple
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from tools.android_shell_utils import read_dmabuf_with_adb
+from tools.android_shell_utils import dmabuf_shell_commands, run_adb_shell
 
 
 @dataclass
@@ -73,6 +73,15 @@ class DmaBufData:
     def total_mb(self) -> float:
         return self.total_bytes / 1024 / 1024
 
+    @property
+    def exporters(self):
+        totals = {}
+        for entry in self.entries:
+            bucket = totals.setdefault(entry.exporter, {"count": 0, "size_bytes": 0})
+            bucket["count"] += 1
+            bucket["size_bytes"] += entry.size_bytes
+        return totals
+
     def get_categories(self) -> List[DmaBufCategory]:
         """返回所有非空分类"""
         categories = [self.gpu, self.display, self.camera, self.video, self.audio, self.other]
@@ -115,6 +124,33 @@ def categorize_device(device_name: str) -> str:
     return 'other'
 
 
+def parse_process_dmabuf(content, expected_pid=None):
+    """Read a single AOSP dmabuf_dump PID section, ignoring system-wide totals."""
+    identities = re.findall(r'(?m)^[ \t]*[^\r\n]+:(\d+)[ \t]*$', content)
+    totals = re.findall(r'(?m)^[ \t]*PROCESS TOTAL[ \t]+(\d+) kB[ \t]+(\d+) kB', content)
+    if len(identities) != 1 or len(totals) != 1:
+        return None
+    pid = int(identities[0])
+    if expected_pid is not None and pid != expected_pid:
+        return None
+    rss, pss = map(int, totals[0])
+    rows = re.findall(r'(?m)^[^\n]*?\s+(\d+) kB[ \t]+\d+ kB[ \t]+\d+[ \t]+(\d+)[ \t]+(\S+)[ \t]*$', content)
+    exporters = {}
+    inodes = set()
+    for size, inode, exporter in rows:
+        if inode in inodes:
+            return None
+        inodes.add(inode)
+        stats = exporters.setdefault(exporter, {"count": 0, "referenced_kb": 0})
+        stats["count"] += 1
+        stats["referenced_kb"] += int(size)
+    return {"pid": pid, "referenced_kb": rss, "reported_pss_kb": pss,
+            "parsed_buffer_count": len(rows), "exporters": exporters,
+            "scope": "buffers-visible-to-dmabuf_dump-for-pid",
+            "sharing_scope": "visible-references-only"}
+
+
+
 def parse_dmabuf_bufinfo(content: str) -> DmaBufData:
     """
     解析 /sys/kernel/debug/dma_buf/bufinfo 输出
@@ -137,6 +173,24 @@ def parse_dmabuf_bufinfo(content: str) -> DmaBufData:
     data = DmaBufData()
     lines = content.strip().split('\n')
 
+    if 'DMA-BUF per-buffer stats' in content:
+        totals = re.search(r'Total DMA-BUF count:\s*(\d+), Total DMA-BUF size\(bytes\):\s*(\d+)', content)
+        if 'unable to read' in content.lower():
+            raise ValueError('Unable to read DMA-BUF sysfs statistics')
+        if not totals:
+            raise ValueError('Incomplete DMA-BUF sysfs statistics')
+        data.total_count, data.total_bytes = map(int, totals.groups())
+        table = content.split('DMA-BUF exporter stats')[0]
+        for inode, size, exporter in re.findall(
+            r'(?m)^\s*(\d+)\s*\|\s*(\d+)\s*\|[ \t]*([^|\s]+)[ \t]*\|?[ \t]*$', table
+        ):
+            data.entries.append(DmaBufEntry(size_bytes=int(size), inode=int(inode), exporter=exporter))
+        if len(data.entries) != data.total_count or sum(entry.size_bytes for entry in data.entries) != data.total_bytes:
+            raise ValueError('DMA-BUF sysfs rows disagree with reported totals')
+        return data
+
+    if not re.search(r'(?im)^\s*Dma-buf Objects|^Total \d+ objects, \d+ bytes', content):
+        raise ValueError('Unrecognized DMA-BUF debugfs inventory')
     current_entry: Optional[DmaBufEntry] = None
     reading_devices = False
 
@@ -193,7 +247,7 @@ def parse_dmabuf_bufinfo(content: str) -> DmaBufData:
 
                 entry.flags = int(parts[1], 16) if len(parts[1]) == 8 else int(parts[1])
                 entry.mode = int(parts[2], 16) if len(parts[2]) == 8 else int(parts[2])
-                entry.ref_count = int(parts[3], 16) if len(parts[3]) == 8 else int(parts[3])
+                entry.ref_count = int(parts[3])
                 entry.exporter = parts[4]
                 if len(parts) > 5:
                     entry.inode = int(parts[5])
@@ -203,6 +257,8 @@ def parse_dmabuf_bufinfo(content: str) -> DmaBufData:
                 data.warnings.append(f"Failed to parse line: {line[:50]}... ({e})")
                 continue
 
+    if not re.search(r'(?m)^\s*Total \d+ objects, \d+ bytes', content):
+        raise ValueError("Incomplete DMA-BUF debugfs inventory")
     return data
 
 
@@ -246,11 +302,25 @@ def parse_dmabuf_file(filepath: str) -> DmaBufData:
     return parse_dmabuf_bufinfo(content)
 
 
+def collect_system_dmabuf(shell):
+    errors = []
+    commands = dmabuf_shell_commands() + ['dmabuf_dump -b', "su -c 'dmabuf_dump -b'", 'su 0 dmabuf_dump -b']
+    for command in commands:
+        output, code, stderr = shell(command, 60)
+        if code == 0 and not stderr.strip() and output.strip():
+            try:
+                parse_dmabuf_bufinfo(output)
+            except ValueError as exc:
+                errors.append(f"{command}: {exc}")
+            else:
+                return output, ""
+        else:
+            errors.append(f"{command}: {stderr.strip() or output.strip()[:200] or 'no output'}")
+    return "", "\n".join(errors)
+
+
 def read_dmabuf_from_device(adb_path: str = 'adb') -> Tuple[Optional[str], str]:
-    output, error = read_dmabuf_with_adb(adb_path, timeout=30)
-    if output.strip():
-        return output, ""
-    return None, error or "无法获取 DMA-BUF 数据"
+    return collect_system_dmabuf(lambda command, timeout: run_adb_shell(adb_path, command, timeout))
 
 
 def print_report(data: DmaBufData):
@@ -328,6 +398,8 @@ def to_json(data: DmaBufData) -> Dict[str, object]:
     return {
         'total_mb': round(data.total_mb, 2),
         'total_count': data.total_count,
+        'scope': 'system',
+        'exporters': data.exporters,
         'categories': categories,
         'top_entries': top_entries,
     }
@@ -378,4 +450,7 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except (ValueError, OSError) as exc:
+        sys.exit(str(exc))

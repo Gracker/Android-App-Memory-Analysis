@@ -111,7 +111,7 @@ def build_accounting_ledger(
     external_rows = [
         row
         for row in rows
-        if row["name"] != "TOTAL" and _is_memtrack_row(row["name"])
+        if row["name"] != "TOTAL" and is_memtrack_row(row["name"])
     ]
     external_pss_kb = sum(
         row["meminfo"]["pss_total_kb"] for row in external_rows
@@ -172,6 +172,7 @@ def build_accounting_ledger(
         "rows": rows,
         "dalvik_detail_rows": detail_rows,
         "total_reconciliation": total_comparison,
+        "smaps_page_metrics": (smaps_data or {}).get("page_metrics"),
         "unmapped_smaps_types": unmapped_smaps_types,
     }
 
@@ -239,7 +240,7 @@ def _build_row(
             "status": "see-total-reconciliation",
             "basis": "explicit-total-formula",
         }
-    elif _is_memtrack_row(category.name):
+    elif is_memtrack_row(category.name):
         smaps = {
             "status": "not-comparable",
             "comparable": False,
@@ -485,7 +486,7 @@ def _row_observations(
     return zh, en
 
 
-def _is_memtrack_row(name: str) -> bool:
+def is_memtrack_row(name: str) -> bool:
     return "mtrack" in name.lower()
 
 

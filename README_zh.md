@@ -13,7 +13,7 @@
 | **一键 Dump** | 从连接的设备一键采集所有内存数据 | 部分需要（见下表） |
 | **全景分析** | 多数据源关联分析（meminfo + gfxinfo + hprof + smaps） | 否 |
 | **HPROF 分析** | Java 堆分析、泄漏检测、大对象追踪 | 否 |
-| **SMAPS 分析** | Native 内存映射、详细内存分类 | 是 |
+| **SMAPS 分析** | Native 内存映射、详细内存分类 | 采集视权限而定 |
 | **Meminfo 分析** | 解析 `dumpsys meminfo`，包括 Native Allocations | 否 |
 | **Gfxinfo 分析** | 解析 `dumpsys gfxinfo`，获取 GPU/图形统计 | 否 |
 
@@ -24,7 +24,7 @@
 | dumpsys meminfo | ✅ 完整数据 | ✅ 完整数据 |
 | dumpsys gfxinfo | ✅ 完整数据 | ✅ 完整数据 |
 | hprof dump | ⚠️ 仅 debuggable 应用 | ✅ 所有应用 |
-| smaps | ❌ 权限拒绝 | ✅ 完整数据 |
+| smaps | debuggable 进程可尝试 run-as，取决于设备策略 | ✅ 完整数据 |
 
 ## 快速开始
 
@@ -40,13 +40,14 @@
 - 工具支持 Android 4.0 到 Android 17+ 的输入格式，解析逻辑覆盖 Scudo、GWP-ASan、DMA-BUF、stack/TLS、JIT cache 等较新的分配器与映射命名。
 - 全景分析现在以 `dumpsys meminfo` 原始行序作为主账本，在每个可比较行上附加同类 `smaps` PSS/SwapPSS 与映射证据；memtrack 行明确标为不可比较。仅输入 smaps 时仍可输出 native allocator、graphics、DMA-BUF、code、stack 和 top mapping。
 - Android 17 app memory limits 是 Android 17 设备上的 all-app 运行时行为。Live dump 现在会在依赖 PID 的采集前归档 `exit_info.txt`、`memory_limiter_status.txt`、package UID、进程列表、Android release/sdk、build fingerprint 和 page size。
-- `smaps` 采集按以下兜底顺序执行，兼容更多设备：
-  1) `adb shell cat /proc/<pid>/smaps`
-  2) `adb shell su -c "cat /proc/<pid>/smaps"`
-  3) `adb shell su 0 cat /proc/<pid>/smaps`
+- smaps 采集依次尝试 debuggable 应用的 run-as、shell 和可用的 su 调用方式。
 - PID 获取优先使用 `pidof`，失败时回退到解析 `ps -A`。
 - Android 17 构建、memory-limiter、运行时和证据清单见 [Android 17 / API 37 适配 Review](./docs/zh/android_17_adaptation_review.md)。
 - Android 16 与 16 KB page size 基线见 [Android 16 / API 36 适配 Review](./docs/zh/android_16_adaptation_review.md)。
+
+### DMA-BUF、GPU 与进程页
+
+多台设备或多个 Android 用户同时运行同名应用时，使用 `live --serial SERIAL --package PACKAGE --pid PID`。子进程可写成 `PACKAGE:process`。Panorama 自动发现 `process_dmabuf.txt` 和 `dmabuf_debug.txt`，也可用 `--process-dmabuf` 和 `-D` 分别指定。前者给出目标 PID 可见的 buffer 引用，后者统计系统 exporter。GPU 报告分别展示 HWUI、gralloc 导入和分配估算。smaps 页统计保留每个字段的 VMA 覆盖数。对两个采集目录运行 `diff` 可比较双方都有的指标。[架构复查与后续验收](docs/zh/architecture-review-1.4.md)
 
 ### 安装
 
@@ -180,12 +181,7 @@ TOTAL               337790     293788       162          -     -  see-total
   GPU Cache:             15.34 MB
   GraphicBuffer:         12.45 MB
 
-📈 Native 内存追踪:
-------------------------------
-  可追踪 Native:        28.45 MB (83.2%)
-  未追踪 Native:         5.76 MB (16.8%)
-
-  ⚠️ 警告: 存在较大的未追踪 Native 内存
+Native Heap PSS 和 Native Allocations 明细分别展示。
 
 🎨 UI 资源统计:
 ------------------------------
@@ -200,7 +196,7 @@ TOTAL               337790     293788       162          -     -  see-total
 1. **meminfo 逐行主账本**：保留熟悉的每个 meminfo 分类和字段
 2. **smaps 行级旁证**：补充分类 PSS/SwapPSS、allocator subtype、映射与显式对账
 3. **Bitmap 关联分析**：将 Java Bitmap 对象与 Native 像素内存关联
-4. **Native 内存追踪**：识别可追踪 vs 未追踪的 Native 分配
+4. **Native 内存追踪**：分别展示 Native Heap PSS 和已列出的 Native Allocations
 5. **GPU 内存分析**：GraphicBuffer 和 GPU 缓存使用情况
 6. **UI 资源统计**：View 层级和 Activity 泄漏检测
 7. **异常检测**：自动检测潜在问题并发出警告

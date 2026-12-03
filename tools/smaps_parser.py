@@ -27,7 +27,7 @@ Usage:
 import argparse
 import re
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 import sys
 from datetime import datetime
@@ -193,6 +193,7 @@ class SmapsEntry:
     sub_heap_type: int = HEAP_UNKNOWN
     pss_kb: int = 0
     swap_pss_kb: int = 0
+    page_metrics: dict = field(default_factory=dict)
 
 def help():
     """
@@ -538,6 +539,7 @@ def iter_smaps_entries(filename):
         current_subtype = HEAP_UNKNOWN
         current_pss = 0
         current_swap = 0
+        page_metrics = {}
         previous_type = HEAP_UNKNOWN
         previous_end_address = None
 
@@ -548,6 +550,7 @@ def iter_smaps_entries(filename):
                 name=current_name,
                 heap_type=current_type,
                 sub_heap_type=current_subtype,
+                page_metrics=page_metrics,
                 pss_kb=current_pss,
                 swap_pss_kb=current_swap,
             )
@@ -576,11 +579,18 @@ def iter_smaps_entries(filename):
                 previous_end_address = end_address
                 current_pss = 0
                 current_swap = 0
+                page_metrics = {}
                 continue
 
             if current_name is None:
                 continue
 
+            key, _, value = line.partition(':')
+            if key in ('Rss', 'Private_Dirty', 'Private_Clean', 'Shared_Dirty', 'Shared_Clean', 'Anonymous', 'Swap', 'Locked', 'Size', 'KernelPageSize'):
+                fields = value.split()
+                if len(fields) == 2 and fields[1] == 'kB' and fields[0].isdigit():
+                    page_metrics[key] = int(fields[0])
+                continue
             pss_match = match_pss(line)
             if pss_match:
                 try:
@@ -718,7 +728,16 @@ def parse_smaps_summary(filename, top_n=10):
     total_swap = 0
     entry_count = 0
 
+    page_totals = Counter()
+    page_coverage = Counter()
+    kernel_page_sizes = Counter()
     for entry in iter_smaps_entries(filename):
+        for key, value in entry.page_metrics.items():
+            if key == 'KernelPageSize':
+                kernel_page_sizes[value] += 1
+            else:
+                page_totals[key] += value
+                page_coverage[key] += 1
         entry_count += 1
         total_pss += entry.pss_kb
         total_swap += entry.swap_pss_kb
@@ -841,6 +860,11 @@ def parse_smaps_summary(filename, top_n=10):
     return {
         "file": filename,
         "entry_count": entry_count,
+        "page_metrics": {
+            "observed_kb": dict(page_totals),
+            "vmas_reporting": dict(page_coverage),
+            "kernel_page_size_kb_vma_counts": dict(sorted(kernel_page_sizes.items())),
+        },
         "total_pss_kb": total_pss,
         "total_swap_pss_kb": total_swap,
         "aggregates": aggregates,

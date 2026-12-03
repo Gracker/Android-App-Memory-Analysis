@@ -17,6 +17,9 @@ from .history import (
 from .log_signals import scan_android_log
 
 
+from tools.dmabuf_parser import parse_process_dmabuf
+from tools.gfxinfo_parser import GfxinfoParser, graphics_memory
+
 MAX_SNIFF_BYTES = 128 * 1024
 MAX_DEFAULT_HASH_BYTES = 512 * 1024 * 1024
 MAX_TOTAL_DEFAULT_HASH_BYTES = 1024 * 1024 * 1024
@@ -79,6 +82,8 @@ def _validate_meminfo(path: Path) -> Tuple[str, List[str], Dict[str, Any]]:
     if status == "ok":
         content = _read_text(path)
         match = re.search(r"MEMINFO\s+in\s+pid\s+(\d+)\s+\[([^\]]+)\]", content, re.I)
+        if len(re.findall(r"MEMINFO in pid \d+ \[", content, re.I)) > 1:
+            return "invalid", ["multiple process meminfo sections"], {}
         if match:
             metadata.update({"pid": match.group(1), "package": match.group(2).strip()})
     return status, messages, metadata
@@ -145,26 +150,39 @@ def _validate_zram(path: Path) -> Tuple[str, List[str], Dict[str, Any]]:
 
 
 def _validate_gfxinfo(path: Path) -> Tuple[str, List[str], Dict[str, Any]]:
-    return _validate_markers(
-        path,
-        [
-            ("graphics info for pid",),
-            ("janky frames",),
-            ("profile data in ms",),
-            ("view hierarchy",),
-        ],
+    status, messages, metadata = _validate_markers(
+        path, [("graphics info for pid",), ("janky frames",), ("profile data in ms",), ("view hierarchy",)],
         "dumpsys gfxinfo",
     )
+    if status == "ok":
+        try:
+            data = GfxinfoParser(_read_text(path)).parse()
+        except (ValueError, OverflowError):
+            return "invalid", ["multiple or malformed graphics process records"], {}
+        metadata.update({key: value for key, value in graphics_memory(data).items()
+                         if key not in ("caches", "pipeline") and value is not None})
+        if data.package_name:
+            metadata["package"] = data.package_name
+        metadata["sampled"] = path.stat().st_size > MAX_SNIFF_BYTES
+    return status, messages, metadata
 
 
 def _validate_dmabuf(path: Path) -> Tuple[str, List[str], Dict[str, Any]]:
-    status, messages, metadata = _validate_nonempty_text(path)
-    if status != "ok":
-        return status, messages, metadata
     content = _read_text(path).lower()
-    if "dma" in content or "size" in content or "inode" in content:
-        return "ok", ["recognized non-empty DMA-BUF evidence"], {}
-    return "invalid", ["non-empty file lacks recognizable DMA-BUF fields"], {}
+    if "unable to read" in content or "permission denied" in content:
+        return "command_failed", ["system DMA-BUF statistics were unreadable"], {}
+    if "dma-buf per-buffer stats" in content or "dma-buf objects" in content:
+        return "ok", ["recognized system DMA-BUF inventory"], {"scope": "system"}
+    return "invalid", ["missing system DMA-BUF inventory signature"], {}
+
+
+def _validate_process_dmabuf(path: Path) -> Tuple[str, List[str], Dict[str, Any]]:
+    content = _read_text(path)
+    summary = parse_process_dmabuf(content)
+    if summary is None:
+        return "invalid", ["no complete single-process DMA-BUF summary in sampled content"], {}
+    summary.pop("exporters", None)
+    return "ok", ["single-process DMA-BUF reference totals"], summary
 
 
 def _validate_device_context(path: Path) -> Tuple[str, List[str], Dict[str, Any]]:
@@ -411,6 +429,7 @@ ARTIFACT_SPECS: Tuple[ArtifactSpec, ...] = (
     ArtifactSpec("proc_meminfo", ("proc_meminfo.txt", "proc-meminfo.txt"), ("*proc*meminfo*.txt",), "system-pages", "low", _validate_proc_meminfo),
     ArtifactSpec("pressure_memory", ("pressure_memory.txt", "pressure-memory.txt"), ("*pressure*memory*.txt",), "pressure-time", "low", _validate_pressure),
     ArtifactSpec("zram", ("zram_swap.txt", "proc_swaps.txt", "proc-swaps.txt"), ("*zram*.txt", "*swaps*.txt"), "swap", "low", _validate_zram),
+    ArtifactSpec("process_dmabuf", ("process_dmabuf.txt",), ("*process*dmabuf*.txt",), "process-buffer-references", "low", _validate_process_dmabuf),
     ArtifactSpec("dmabuf", ("dmabuf_debug.txt", "dmabuf.txt", "bufinfo.txt"), ("*dmabuf*.txt", "*dma_buf*.txt"), "cross-process-buffers", "low", _validate_dmabuf),
     ArtifactSpec("exit_info", ("exit_info.txt", "exit-info.txt"), ("*exit*info*.txt",), "process-exit", "low", _validate_nonempty_text),
     ArtifactSpec("memory_limiter_status", ("memory_limiter_status.txt", "memory-limiter-status.txt"), (), "device-policy", "low", _validate_nonempty_text),
@@ -803,6 +822,8 @@ def _classify_additional_file(
             "pressure_memory",
             "zram",
             "gfxinfo",
+            "process_dmabuf",
+            "dmabuf",
             "device_context",
         ):
             spec = _spec_for(artifact_type)
@@ -973,13 +994,13 @@ def _apply_capture_manifest_statuses(
 ) -> None:
     """Preserve collector outcomes when no usable artifact reached disk."""
     manifest_path = root / "manifest.json"
-    if not manifest_path.is_file():
+    if manifest_path.is_symlink() or not manifest_path.is_file():
         return
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return
-    if manifest.get("manifest_type") != "android-memory-capture-manifest":
+    if not isinstance(manifest, dict) or manifest.get("manifest_type") != "android-memory-capture-manifest":
         return
 
     type_aliases = {"zram_swap": "zram"}
@@ -1019,12 +1040,18 @@ def _apply_capture_manifest_statuses(
             ]
         else:
             continue
-        artifact.path = outcome.get("path") or artifact.path
+        def manifest_path_value(value):
+            if not isinstance(value, str) or not value:
+                return None
+            path = Path(value)
+            return path.name if path.is_absolute() or ".." in path.parts else value
+
+        artifact.path = manifest_path_value(outcome.get("path")) or artifact.path
         artifact.source = "capture-manifest"
         artifact.metadata = {
             "capture_status": manifest_status,
             "command_template": outcome.get("command_template"),
-            "error_path": outcome.get("error_path"),
+            "error_path": manifest_path_value(outcome.get("error_path")),
             "error_size_bytes": outcome.get("error_size_bytes"),
             "error_sha256": outcome.get("error_sha256"),
         }
@@ -1051,6 +1078,8 @@ def _find_candidates(
                 seen.add(candidate)
     for pattern in spec.globs:
         for candidate in ordered_files:
+            if spec.artifact_type == "dmabuf" and candidate.name == "process_dmabuf.txt":
+                continue
             relative = candidate.relative_to(root)
             matches = relative.match(pattern)
             if not matches and pattern.startswith("**/"):
@@ -1115,7 +1144,7 @@ def _inspect_candidate(
         try:
             status, messages, metadata = spec.validator(candidate)
         except OSError as exc:
-            status, messages, metadata = "unreadable", ["cannot inspect artifact: {}".format(exc)], {}
+            status, messages, metadata = "unreadable", ["cannot inspect artifact ({})".format(type(exc).__name__)], {}
 
     digest = None
     cache_key = str(candidate.resolve())
@@ -1274,13 +1303,14 @@ def collect_subject_context(
 
 def _collect_meta_candidates(root: Path, candidates: Dict[str, Dict[str, Any]]) -> None:
     manifest_path = root / "manifest.json"
-    if manifest_path.is_file():
+    if not manifest_path.is_symlink() and manifest_path.is_file():
         try:
             data = json.loads(manifest_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             data = {}
-        subject = data.get("subject", data)
-        device = subject.get("device", {}) if isinstance(subject, dict) else {}
+        subject = data.get("subject", data) if isinstance(data, dict) else {}
+        device = subject.get("device") if isinstance(subject, dict) else None
+        device = device if isinstance(device, dict) else {}
         if isinstance(subject, dict):
             mapping = {
                 "package": subject.get("package"),
@@ -1297,7 +1327,7 @@ def _collect_meta_candidates(root: Path, candidates: Dict[str, Dict[str, Any]]) 
                     candidates[key]["manifest"] = value
 
     meta_path = root / "meta.txt"
-    if meta_path.is_file():
+    if not meta_path.is_symlink() and meta_path.is_file():
         try:
             lines = _read_text(meta_path).splitlines()
         except OSError:
@@ -1330,7 +1360,7 @@ def _collect_standalone_context(root: Path, candidates: Dict[str, Dict[str, Any]
     }
     for field_name, filename in mapping.items():
         path = root / filename
-        if path.is_file():
+        if not path.is_symlink() and path.is_file():
             try:
                 value = _read_text(path, limit=4096).strip()
             except OSError:
@@ -1344,7 +1374,7 @@ def _collect_artifact_metadata(
     artifact_groups: Dict[str, List[ArtifactEvidence]],
 ) -> None:
     valid_meminfo = [
-        artifact for artifact in artifact_groups.get("meminfo", [])
+        artifact for kind in ("meminfo", "gfxinfo", "process_dmabuf") for artifact in artifact_groups.get(kind, [])
         if artifact.status == "ok"
     ]
     for meminfo in valid_meminfo:
@@ -1419,7 +1449,7 @@ def _collect_explicit_context(
 
 
 def _collect_directory_context(root: Path, candidates: Dict[str, Dict[str, Any]]) -> None:
-    match = re.match(r"(.+)_([0-9]{8}_[0-9]{6})$", root.name)
+    match = re.match(r"(.+)_([0-9]{8}_[0-9]{6})(?:_[a-z0-9_]{8})?$", root.name)
     if match:
         candidates["package"]["directory"] = match.group(1)
         candidates["timestamp"]["directory"] = match.group(2)
@@ -1466,6 +1496,8 @@ def _normalize_report(
             "timestamp",
             "memory_overview",
             "native_tracking",
+            "graphics_memory",
+            "process_dmabuf",
             "smaps_context",
             "system_memory",
             "zram_swap",
@@ -1524,7 +1556,9 @@ def _report_dependencies(report_type: str, data: Dict[str, Any]) -> List[str]:
     if report_type == "panorama":
         key_dependencies = {
             "memory_overview": "meminfo",
-            "native_tracking": "smaps",
+            "native_tracking": "meminfo",
+            "graphics_memory": "gfxinfo",
+            "process_dmabuf": "process_dmabuf",
             "hprof_summary": "hprof",
             "system_memory": "proc_meminfo",
             "dmabuf_context": "dmabuf",

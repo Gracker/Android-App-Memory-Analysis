@@ -26,7 +26,7 @@ with open(sys.argv[1], "r", encoding="utf-8") as handle:
     data = json.load(handle)
 assert data["schema_version"] == "1.2"
 assert data["context_type"] == "android-memory-ai-context"
-assert data["generator"] == {"name": "android-memory-ai", "version": "1.2.0"}
+assert data["generator"] == {"name": "android-memory-ai", "version": "1.3.0"}
 assert data["request"]["intent"] == "native-memory"
 assert data["request"]["evaluated_intents"] == ["native-memory", "regression"]
 assert data["analysis_contract"]["support_level"] == "insufficient"
@@ -190,7 +190,7 @@ import sys
 
 with open(sys.argv[1], "r", encoding="utf-8") as handle:
     data = json.load(handle)
-assert data["generator"] == {"name": "android-memory-ai", "version": "1.2.0"}
+assert data["generator"] == {"name": "android-memory-ai", "version": "1.3.0"}
 assert data["subject"]["phase"] == "copied-skill-test"
 assert data["analysis_contract"]["privacy"]["local_paths_included"] is False
 PY

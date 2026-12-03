@@ -96,7 +96,11 @@ class GfxinfoData:
     # GPU 缓存
     gpu_caches: List[CacheEntry] = field(default_factory=list)
     gpu_total_bytes: int = 0
-    gpu_purgeable_bytes: int = 0
+    gpu_purgeable_bytes: Optional[int] = None
+
+    imported_gralloc_kb: Optional[float] = None
+    allocator_estimate_kb: Optional[float] = None
+    gpu_usage_reported: bool = False
 
     # GraphicBuffer
     graphic_buffers: List[GraphicBuffer] = field(default_factory=list)
@@ -116,6 +120,8 @@ class GfxinfoParser:
 
     def parse(self) -> GfxinfoData:
         """解析 gfxinfo 内容"""
+        if len(re.findall(r'Graphics info for pid \d+ \[', self.content, re.I)) > 1:
+            raise ValueError("Multiple processes in gfxinfo; collect dumpsys gfxinfo <pid>")
         self._parse_header()
         self._parse_frame_stats()
         self._parse_gpu_stats()
@@ -135,7 +141,7 @@ class GfxinfoParser:
             self.data.realtime = int(m.group(2))
 
         # ** Graphics info for pid 2137 [com.android.systemui] **
-        m = re.search(r'Graphics info for pid (\d+) \[([^\]]+)\]', self.content)
+        m = re.search(r'Graphics info for pid (\d+) \[([^\]]+)\]', self.content, re.I)
         if m:
             self.data.pid = int(m.group(1))
             self.data.package_name = m.group(2)
@@ -240,13 +246,10 @@ class GfxinfoParser:
             r'GPU Caches:(.+?)(?:Total GPU memory usage:|GraphicBufferAllocator)',
             self.content, re.DOTALL
         )
-        if not gpu_section:
-            return
-
-        section = gpu_section.group(1)
+        section = gpu_section.group(1) if gpu_section else ""
 
         # 匹配行如: "    Surface: 17.75 MB (43 entries)"
-        pattern = r'([A-Za-z]+):\s*([\d.]+)\s*(KB|MB|bytes)\s*\((\d+)\s*entr'
+        pattern = r'(?m)^[ \t]*([\w][\w -]*):\s*([\d.]+)\s*(KB|MB|bytes)\s*\((\d+)\s*entr'
         for m in re.finditer(pattern, section):
             name = m.group(1)
             size = float(m.group(2))
@@ -269,13 +272,21 @@ class GfxinfoParser:
         m = re.search(r'Total GPU memory usage:\s*(\d+)\s*bytes', self.content)
         if m:
             self.data.gpu_total_bytes = int(m.group(1))
+            self.data.gpu_usage_reported = True
 
-        m = re.search(r'\(([\d.]+)\s*KB is purgeable\)', self.content)
+        m = re.search(r'Total GPU memory usage:\s*[^\n]*?\(([\d.]+)\s*(bytes|Ki?B|Mi?B) is purgeable\)', self.content)
         if m:
-            self.data.gpu_purgeable_bytes = int(float(m.group(1)) * 1024)
+            self.data.gpu_purgeable_bytes = int(float(m.group(1)) * {'bytes': 1, 'KB': 1024, 'KiB': 1024, 'MB': 1024**2, 'MiB': 1024**2}[m.group(2)])
 
     def _parse_graphic_buffers(self):
         """解析 GraphicBuffer 分配"""
+        for label, field_name in (('Total imported by gralloc', 'imported_gralloc_kb'),
+                                  ('Total allocated by GraphicBufferAllocator (estimate)', 'allocator_estimate_kb')):
+            match = re.search(re.escape(label) + r':\s*([\d.]+)\s*(Ki?B|Mi?B|bytes)\b', self.content)
+            if match:
+                unit = match.group(2)
+                factor = 1024 if unit.startswith('M') else (1 / 1024 if unit == 'bytes' else 1)
+                setattr(self.data, field_name, float(match.group(1)) * factor)
         # 查找 GraphicBufferAllocator 部分
         buffers_section = re.search(
             r'GraphicBufferAllocator buffers:(.+?)(?:\n\n|\Z)',
@@ -321,7 +332,21 @@ class GfxinfoParser:
             'cpu_cache_kb': self.data.cpu_total_bytes / 1024,
             'gpu_cache_mb': self.data.gpu_total_bytes / 1024 / 1024,
             'graphic_buffers_mb': self.data.graphic_buffers_total_kb / 1024,
+            'graphics_memory': graphics_memory(self.data),
         }
+
+
+def graphics_memory(data):
+    return {
+        'pid': data.pid or None,
+        'pipeline': data.pipeline or None,
+        'hwui_gpu_bytes': data.gpu_total_bytes if data.gpu_usage_reported else None,
+        'purgeable_bytes': data.gpu_purgeable_bytes,
+        'caches': [{'name': cache.name, 'bytes': cache.size_bytes, 'entries': cache.entries}
+                   for cache in data.gpu_caches],
+        'allocator_estimate_kb': data.allocator_estimate_kb,
+        'imported_gralloc_kb': data.imported_gralloc_kb,
+    }
 
 
 def parse_gfxinfo_file(file_path: str) -> GfxinfoData:
@@ -360,7 +385,10 @@ def print_gfxinfo_report(data: GfxinfoData):
     print(f"\n--- 内存使用 ---")
     print(f"Max Resource Usage: {data.max_resource_usage_mb:.2f} MB")
     print(f"CPU 缓存: {data.cpu_total_bytes / 1024:.2f} KB (Glyph: {data.cpu_glyph_count} 个字符)")
-    print(f"GPU 缓存: {data.gpu_total_bytes / 1024 / 1024:.2f} MB (可回收: {data.gpu_purgeable_bytes / 1024:.2f} KB)")
+    if data.gpu_usage_reported:
+        print(f"GPU 缓存: {data.gpu_total_bytes / 1024 / 1024:.2f} MB")
+    if data.gpu_purgeable_bytes is not None:
+        print(f"GPU 可回收: {data.gpu_purgeable_bytes / 1024:.2f} KB")
 
     if data.gpu_caches:
         print(f"\n  GPU 缓存详情:")

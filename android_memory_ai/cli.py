@@ -68,6 +68,7 @@ def build_parser() -> argparse.ArgumentParser:
     artifact_group.add_argument("--pressure-memory")
     artifact_group.add_argument("-Z", "--zram")
     artifact_group.add_argument("-D", "--dmabuf")
+    artifact_group.add_argument("--process-dmabuf")
     artifact_group.add_argument("--exit-info")
     artifact_group.add_argument("--analysis-report")
     artifact_group.add_argument("--comparison-report")
@@ -119,6 +120,7 @@ def main(argv=None) -> int:
         "pressure_memory": args.pressure_memory,
         "zram": args.zram,
         "dmabuf": args.dmabuf,
+        "process_dmabuf": args.process_dmabuf,
         "exit_info": args.exit_info,
         "analysis_report": args.analysis_report,
         "comparison_report": args.comparison_report,

@@ -29,10 +29,10 @@ from typing import Dict, List, Optional, Any
 
 # Import parsers
 from meminfo_parser import parse_meminfo_file, MeminfoParser, MeminfoData
-from gfxinfo_parser import parse_gfxinfo_file, GfxinfoData
+from gfxinfo_parser import parse_gfxinfo_file, GfxinfoData, graphics_memory
 from hprof_parser import HprofParser
 from proc_meminfo_parser import parse_proc_meminfo_file, ProcMeminfoData
-from dmabuf_parser import parse_dmabuf_file, DmaBufData
+from dmabuf_parser import parse_dmabuf_file, DmaBufData, parse_process_dmabuf
 from zram_parser import parse_zram_swap_file, ZramSwapData
 from smaps_parser import parse_smaps_summary
 from accounting_ledger import (
@@ -70,7 +70,7 @@ class BitmapCorrelation:
 class NativeMemoryTracking:
     """Native 内存追踪结果"""
     # 来自 meminfo
-    native_heap_pss_kb: int = 0
+    native_heap_pss_kb: Optional[int] = None
 
     # 可追踪部分
     bitmap_kb: float = 0
@@ -78,9 +78,7 @@ class NativeMemoryTracking:
     other_nonmalloced_kb: float = 0
     tracked_total_kb: float = 0
 
-    # 未追踪部分
-    untracked_kb: float = 0
-    untracked_percent: float = 0
+    allocations_reported: bool = False
 
     # 分析结论
     tracking_notes: List[str] = field(default_factory=list)
@@ -313,12 +311,14 @@ class ThresholdViolation:
 class PanoramaAnalyzer:
     """全景分析器"""
 
-    def __init__(self, meminfo_file=None, gfxinfo_file=None, hprof_file=None, smaps_file=None, proc_meminfo_file=None, dmabuf_file=None, zram_swap_file=None, threshold_config=None):
+    def __init__(self, meminfo_file=None, gfxinfo_file=None, hprof_file=None, smaps_file=None, proc_meminfo_file=None, dmabuf_file=None, zram_swap_file=None, threshold_config=None, process_dmabuf_file=None):
         self.meminfo_file = meminfo_file
         self.gfxinfo_file = gfxinfo_file
         self.hprof_file = hprof_file
         self.smaps_file = smaps_file
         self.proc_meminfo_file = proc_meminfo_file
+        self.process_dmabuf_file = process_dmabuf_file
+        self.process_dmabuf = None
         self.dmabuf_file = dmabuf_file
         self.zram_swap_file = zram_swap_file
         self.threshold_config = threshold_config
@@ -361,6 +361,19 @@ class PanoramaAnalyzer:
         if self.gfxinfo_file and os.path.exists(self.gfxinfo_file):
             self.gfxinfo_data = parse_gfxinfo_file(self.gfxinfo_file)
 
+        if self.meminfo_data and self.gfxinfo_data:
+            for attr in ('pid', 'package_name'):
+                primary = getattr(self.meminfo_data, attr)
+                secondary = getattr(self.gfxinfo_data, attr)
+                if primary and secondary and primary != secondary:
+                    raise ValueError(f"meminfo and gfxinfo describe different processes ({attr})")
+        if self.process_dmabuf_file:
+            with open(self.process_dmabuf_file, encoding='utf-8', errors='replace') as handle:
+                pid = next((source.pid for source in (self.meminfo_data, self.gfxinfo_data) if source and source.pid), None)
+                self.process_dmabuf = parse_process_dmabuf(handle.read(), pid)
+            if self.process_dmabuf is None:
+                raise ValueError("Incomplete process DMA-BUF report or mismatched PID")
+
         # 解析 HPROF 文件
         if self.hprof_file and os.path.exists(self.hprof_file):
             hprof_path = None
@@ -391,9 +404,8 @@ class PanoramaAnalyzer:
         if self.dmabuf_file and os.path.exists(self.dmabuf_file):
             try:
                 self.dmabuf_data = parse_dmabuf_file(self.dmabuf_file)
-            except Exception as e:
-                print(f"警告: DMA-BUF 解析失败: {e}", file=sys.stderr)
-                self.dmabuf_data = None
+            except (ValueError, OSError) as error:
+                raise ValueError(f"Invalid system DMA-BUF input: {error}") from error
 
         # 解析 zRAM/Swap 文件
         if self.zram_swap_file and os.path.exists(self.zram_swap_file):
@@ -415,6 +427,9 @@ class PanoramaAnalyzer:
         """执行全景分析"""
         self.parse_all()
 
+        if not any((self.meminfo_data, self.gfxinfo_data, self.hprof_data, self.smaps_data,
+                    self.proc_meminfo_data, self.dmabuf_data, self.process_dmabuf, self.zram_swap_data)):
+            raise ValueError("No selected memory sources could be parsed")
         result = PanoramaResult()
 
         # 基础信息
@@ -504,12 +519,6 @@ class PanoramaAnalyzer:
             bc.correlation_notes.append(
                 f"检测到 {bc.meminfo_count} 个 Bitmap，共 {bc.meminfo_total_kb/1024:.2f} MB"
             )
-
-            # malloced vs nonmalloced 比例
-            if bc.meminfo_nonmalloced_count > bc.meminfo_malloced_count:
-                bc.correlation_notes.append(
-                    f"大部分 Bitmap ({bc.meminfo_nonmalloced_count}/{bc.meminfo_count}) 使用 Native 直接分配"
-                )
 
             # GPU 缓存使用
             if bc.gpu_cache_mb > 50:
@@ -614,7 +623,8 @@ class PanoramaAnalyzer:
                 )
             return
 
-        nt.native_heap_pss_kb = self.meminfo_data.native_heap_pss
+        native_row = self.meminfo_data.categories.get("Native Heap")
+        nt.native_heap_pss_kb = native_row.pss_total if native_row else None
 
         # 可追踪部分（来自 Native Allocations）
         for alloc in self.meminfo_data.native_allocations:
@@ -627,23 +637,8 @@ class PanoramaAnalyzer:
 
         nt.tracked_total_kb = nt.bitmap_kb + nt.other_malloced_kb + nt.other_nonmalloced_kb
 
-        # 未追踪部分
-        nt.untracked_kb = nt.native_heap_pss_kb - nt.tracked_total_kb
-        if nt.native_heap_pss_kb > 0:
-            nt.untracked_percent = (nt.untracked_kb / nt.native_heap_pss_kb) * 100
-
-        # 分析结论
-        if nt.untracked_kb > 10 * 1024:  # > 10MB
-            nt.tracking_notes.append(
-                f"发现 {nt.untracked_kb/1024:.1f} MB ({nt.untracked_percent:.1f}%) 未追踪的 Native 内存"
-            )
-            nt.tracking_notes.append(
-                "可能来源: C/C++ 库分配、JNI 分配、第三方 SDK"
-            )
-        else:
-            nt.tracking_notes.append(
-                f"Native 内存追踪良好，{100-nt.untracked_percent:.1f}% 可追踪"
-            )
+        nt.allocations_reported = bool(self.meminfo_data.native_allocations)
+        nt.tracking_notes.append("Native Allocations 记录分配大小，Native Heap PSS 记录驻留页的比例份额。两者无法计算追踪覆盖率。")
 
         sc = result.smaps_context
         if sc.available and sc.native_heap_mb > 0:
@@ -651,7 +646,7 @@ class PanoramaAnalyzer:
                 f"smaps native allocator PSS 旁证: {sc.native_heap_mb:.1f} MB (不覆盖 dumpsys meminfo Native Heap)"
             )
             smaps_native_kb = sc.native_heap_mb * 1024
-            if nt.native_heap_pss_kb > 0:
+            if nt.native_heap_pss_kb and nt.native_heap_pss_kb > 0:
                 diff_kb = abs(nt.native_heap_pss_kb - smaps_native_kb)
                 diff_percent = diff_kb / max(nt.native_heap_pss_kb, smaps_native_kb) * 100
                 if diff_kb > 10 * 1024 and diff_percent > 30:
@@ -792,14 +787,6 @@ class PanoramaAnalyzer:
                 f"主要占用: {', '.join(categories)}"
             )
 
-            # 与 Graphics 内存关联
-            if result.graphics_mb > 0 and dc.total_mb > 0:
-                # DMA-BUF 通常是 Graphics 内存的一部分
-                if dc.gpu_mb > result.graphics_mb * 0.5:
-                    dc.dmabuf_notes.append(
-                        f"GPU DMA-BUF ({dc.gpu_mb:.1f} MB) 占 Graphics ({result.graphics_mb:.1f} MB) 的主要部分"
-                    )
-
     def _analyze_zram_swap(self, result: PanoramaResult):
         """zRAM/Swap 分析"""
         if not self.zram_swap_data:
@@ -876,16 +863,6 @@ class PanoramaAnalyzer:
     def _detect_anomalies(self, result: PanoramaResult):
         """检测异常"""
         anomalies = result.anomalies
-
-        # 1. 大量未追踪 Native 内存
-        nt = result.native_tracking
-        if nt.untracked_kb > 20 * 1024:  # > 20MB
-            anomalies.append({
-                'type': 'UNTRACKED_NATIVE',
-                'severity': 'HIGH',
-                'description': f"{nt.untracked_kb/1024:.1f} MB 未追踪的 Native 内存",
-                'suggestion': '使用 malloc_debug 或 ASan 检测 Native 内存分配'
-            })
 
         # 2. 高卡顿率
         if result.janky_percent > 10:
@@ -1039,15 +1016,7 @@ class PanoramaAnalyzer:
 
         # 比例阈值检查
         if tc.native_untracked_percent is not None:
-            untracked = result.native_tracking.untracked_percent
-            if untracked > tc.native_untracked_percent:
-                violations.append(ThresholdViolation(
-                    name="Native 未追踪",
-                    threshold=tc.native_untracked_percent,
-                    actual=untracked,
-                    unit="%",
-                    severity="WARNING"
-                ))
+            raise ValueError("--threshold-native-untracked cannot be evaluated from allocation sizes and PSS")
 
         if tc.janky_percent is not None and result.janky_percent > tc.janky_percent:
             violations.append(ThresholdViolation(
@@ -1109,6 +1078,24 @@ class PanoramaAnalyzer:
                 ))
 
         return violations
+
+    def _graphics_evidence_lines(self):
+        lines = []
+        if self.gfxinfo_data:
+            graphics = graphics_memory(self.gfxinfo_data)
+            for key in ('hwui_gpu_bytes', 'purgeable_bytes', 'allocator_estimate_kb', 'imported_gralloc_kb'):
+                if graphics[key] is not None:
+                    lines.append(f"{key}: {graphics[key]}")
+        if self.process_dmabuf:
+            lines.append(f"PID {self.process_dmabuf['pid']} DMA-BUF 引用: {self.process_dmabuf['referenced_kb']} kB")
+        if self.dmabuf_data:
+            for name, stats in sorted(self.dmabuf_data.exporters.items(), key=lambda item: -item[1]['size_bytes'])[:10]:
+                lines.append(f"系统 DMA-BUF exporter {name}: {stats['size_bytes']} bytes ({stats['count']} buffers)")
+        if self.smaps_data:
+            metrics = self.smaps_data['page_metrics']
+            for key, value in metrics['observed_kb'].items():
+                lines.append(f"smaps {key}: {value} kB ({metrics['vmas_reporting'][key]}/{self.smaps_data['entry_count']} VMAs)")
+        return lines
 
     def print_report(self):
         """打印分析报告"""
@@ -1252,17 +1239,18 @@ class PanoramaAnalyzer:
             for note in bc.correlation_notes:
                 print(f"  > {note}")
 
+        for line in self._graphics_evidence_lines():
+            print(line)
+
         # Native 追踪
         nt = result.native_tracking
         print(f"\n{'─' * 40}")
         print("[ Native 内存追踪 ]")
         print(f"{'─' * 40}")
-        print(f"Native Heap PSS: {nt.native_heap_pss_kb/1024:.2f} MB")
-        print(f"  - 可追踪: {nt.tracked_total_kb/1024:.2f} MB ({100-nt.untracked_percent:.1f}%)")
-        print(f"    - Bitmap: {nt.bitmap_kb/1024:.2f} MB")
-        print(f"    - Other malloced: {nt.other_malloced_kb/1024:.2f} MB")
-        print(f"    - Other nonmalloced: {nt.other_nonmalloced_kb/1024:.2f} MB")
-        print(f"  - 未追踪: {nt.untracked_kb/1024:.2f} MB ({nt.untracked_percent:.1f}%)")
+        if nt.native_heap_pss_kb is not None:
+            print(f"Native Heap PSS: {nt.native_heap_pss_kb/1024:.2f} MB")
+        if nt.allocations_reported:
+            print(f"Native Allocations 已列出: {nt.tracked_total_kb/1024:.2f} MB")
         for note in nt.tracking_notes:
             print(f"  > {note}")
 
@@ -1337,9 +1325,9 @@ class PanoramaAnalyzer:
 
         return violations
 
-    def to_json(self, indent=2) -> str:
+    def to_json(self, indent=2, result=None) -> str:
         """将分析结果转换为 JSON 格式"""
-        result = self.analyze()
+        result = result or self.analyze()
 
         # Convert dataclass to dict
         data = {
@@ -1367,12 +1355,15 @@ class PanoramaAnalyzer:
                 'graphic_buffers_mb': round(result.bitmap_correlation.graphic_buffers_kb / 1024, 2),
             },
             'native_tracking': {
-                'native_heap_pss_mb': round(result.native_tracking.native_heap_pss_kb / 1024, 2),
-                'tracked_mb': round(result.native_tracking.tracked_total_kb / 1024, 2),
-                'tracked_percent': round(100 - result.native_tracking.untracked_percent, 1),
-                'untracked_mb': round(result.native_tracking.untracked_kb / 1024, 2),
-                'untracked_percent': round(result.native_tracking.untracked_percent, 1),
+                'native_heap_pss_mb': (round(result.native_tracking.native_heap_pss_kb / 1024, 2)
+                                       if result.native_tracking.native_heap_pss_kb is not None else None),
+                'tracked_mb': (round(result.native_tracking.tracked_total_kb / 1024, 2)
+                               if result.native_tracking.allocations_reported else None),
+                'tracked_percent': None, 'untracked_mb': None, 'untracked_percent': None,
+                'coverage_status': 'incomparable-accounting-domains',
             },
+            'graphics_memory': graphics_memory(self.gfxinfo_data) if self.gfxinfo_data else None,
+            'process_dmabuf': self.process_dmabuf,
             'hprof_summary': {
                 'total_instances': result.hprof_summary.total_instances,
                 'total_arrays': result.hprof_summary.total_arrays,
@@ -1399,6 +1390,8 @@ class PanoramaAnalyzer:
             'dmabuf_context': {
                 'total_mb': round(result.dmabuf_context.total_mb, 2),
                 'total_count': result.dmabuf_context.total_count,
+                'scope': 'system',
+                'exporters': self.dmabuf_data.exporters,
                 'categories': {
                     'gpu': {'mb': round(result.dmabuf_context.gpu_mb, 2), 'count': result.dmabuf_context.gpu_count},
                     'display': {'mb': round(result.dmabuf_context.display_mb, 2), 'count': result.dmabuf_context.display_count},
@@ -1407,7 +1400,7 @@ class PanoramaAnalyzer:
                     'audio': {'mb': round(result.dmabuf_context.audio_mb, 2), 'count': result.dmabuf_context.audio_count},
                     'other': {'mb': round(result.dmabuf_context.other_mb, 2), 'count': result.dmabuf_context.other_count},
                 },
-            } if result.dmabuf_context.total_mb > 0 else None,
+            } if self.dmabuf_data is not None else None,
             'zram_swap': {
                 'swap': {
                     'total_mb': round(result.zram_swap_context.swap_total_mb, 1),
@@ -1430,6 +1423,7 @@ class PanoramaAnalyzer:
                 'total_pss_mb': round(result.smaps_context.total_pss_mb, 2),
                 'total_swap_pss_mb': round(result.smaps_context.total_swap_pss_mb, 2),
                 'entry_count': result.smaps_context.entry_count,
+                'page_metrics': self.smaps_data['page_metrics'],
                 'aggregates': {
                     'native_heap_mb': round(result.smaps_context.native_heap_mb, 2),
                     'native_legacy_heap_mb': round(result.smaps_context.native_legacy_heap_mb, 2),
@@ -1467,9 +1461,9 @@ class PanoramaAnalyzer:
 
         return json.dumps(data, indent=indent, ensure_ascii=False)
 
-    def generate_markdown_report(self) -> str:
+    def generate_markdown_report(self, result=None) -> str:
         """生成 Markdown 格式的分析报告"""
-        result = self.analyze()
+        result = result or self.analyze()
         lines = []
 
         # Header
@@ -1647,21 +1641,19 @@ class PanoramaAnalyzer:
                 lines.append(f"| GraphicBuffer | {bc.graphic_buffers_count} | {bc.graphic_buffers_kb/1024:.2f} MB |")
             lines.append("")
 
+        lines.extend("- " + line for line in self._graphics_evidence_lines())
+        lines.append("")
+
         # Native Tracking
         nt = result.native_tracking
         lines.append("## Native 内存追踪")
         lines.append("")
-        lines.append(f"**Native Heap PSS**: {nt.native_heap_pss_kb/1024:.2f} MB")
+        if nt.native_heap_pss_kb is not None:
+            lines.append(f"Native Heap PSS: {nt.native_heap_pss_kb/1024:.2f} MB")
+        if nt.allocations_reported:
+            lines.append(f"Native Allocations 已列出: {nt.tracked_total_kb/1024:.2f} MB")
+        lines.extend(nt.tracking_notes)
         lines.append("")
-        lines.append("| 分类 | 大小 | 占比 |")
-        lines.append("|------|------|------|")
-        lines.append(f"| 可追踪 | {nt.tracked_total_kb/1024:.2f} MB | {100-nt.untracked_percent:.1f}% |")
-        lines.append(f"| 未追踪 | {nt.untracked_kb/1024:.2f} MB | {nt.untracked_percent:.1f}% |")
-        lines.append("")
-
-        if nt.untracked_percent > 20:
-            lines.append(f"> **警告**: 未追踪的 Native 内存占比较高 ({nt.untracked_percent:.1f}%)")
-            lines.append("")
 
         # HPROF Summary
         hs = result.hprof_summary
@@ -1795,7 +1787,9 @@ def main():
     threshold_group.add_argument('--threshold-bitmap-size', type=float, metavar='MB',
                                   help='Bitmap 总大小阈值 (MB)')
 
+    parser.add_argument('--process-dmabuf', help='dmabuf_dump PID output')
     args = parser.parse_args()
+    process_dmabuf = args.process_dmabuf
 
     meminfo_file = args.meminfo
     gfxinfo_file = args.gfxinfo
@@ -1812,6 +1806,7 @@ def main():
         'smaps': bool(args.smaps),
         'proc_meminfo': bool(args.proc_meminfo),
         'dmabuf': bool(args.dmabuf),
+        'process_dmabuf': bool(process_dmabuf),
         'zram_swap': bool(args.zram_swap),
     }
 
@@ -1823,6 +1818,9 @@ def main():
         return None
 
     # 如果指定了 dump 目录，自动查找文件
+    if args.threshold_native_untracked is not None:
+        parser.error('Native tracking coverage cannot be computed from PSS and allocation sizes')
+
     if args.dump_dir:
         if not os.path.isdir(args.dump_dir):
             print(f"错误: 目录不存在: {args.dump_dir}")
@@ -1833,6 +1831,7 @@ def main():
         hprof_file = hprof_file or find_first_existing(args.dump_dir, 'heap.hprof', 'heap.hprof.gz')
         smaps_file = smaps_file or find_first_existing(args.dump_dir, 'smaps.txt', 'smaps')
         proc_meminfo_file = proc_meminfo_file or find_first_existing(args.dump_dir, 'proc_meminfo.txt')
+        process_dmabuf = process_dmabuf or find_first_existing(args.dump_dir, 'process_dmabuf.txt')
         dmabuf_file = dmabuf_file or find_first_existing(args.dump_dir, 'dmabuf_debug.txt')
         zram_swap_file = zram_swap_file or find_first_existing(args.dump_dir, 'zram_swap.txt')
 
@@ -1843,6 +1842,7 @@ def main():
         'smaps': smaps_file,
         'proc_meminfo': proc_meminfo_file,
         'dmabuf': dmabuf_file,
+        'process_dmabuf': process_dmabuf,
         'zram_swap': zram_swap_file,
     }
 
@@ -1862,12 +1862,12 @@ def main():
 
     # 创建阈值配置
     threshold_config = None
-    if any([
+    if any(value is not None for value in (
         args.threshold_pss, args.threshold_java_heap, args.threshold_native_heap,
         args.threshold_graphics, args.threshold_native_untracked, args.threshold_janky,
         args.threshold_views, args.threshold_activities, args.threshold_bitmaps,
         args.threshold_bitmap_size
-    ]):
+    )):
         threshold_config = ThresholdConfig(
             pss_mb=args.threshold_pss,
             java_heap_mb=args.threshold_java_heap,
@@ -1887,7 +1887,7 @@ def main():
         hprof_file=hprof_file,
         smaps_file=smaps_file,
         proc_meminfo_file=proc_meminfo_file,
-        dmabuf_file=dmabuf_file,
+        dmabuf_file=dmabuf_file, process_dmabuf_file=process_dmabuf,
         zram_swap_file=zram_swap_file,
         threshold_config=threshold_config
     )
@@ -1896,7 +1896,8 @@ def main():
 
     # 根据输出格式选择输出方式
     if args.json:
-        output = analyzer.to_json()
+        result = analyzer.analyze()
+        output = analyzer.to_json(result=result)
         if args.output:
             with open(args.output, 'w', encoding='utf-8') as f:
                 f.write(output)
@@ -1905,10 +1906,10 @@ def main():
             print(output)
         # 对于 JSON 模式也需要检查阈值
         if threshold_config:
-            result = analyzer.analyze()
             violations = analyzer.check_thresholds(result)
     elif args.markdown:
-        output = analyzer.generate_markdown_report()
+        result = analyzer.analyze()
+        output = analyzer.generate_markdown_report(result)
         if args.output:
             with open(args.output, 'w', encoding='utf-8') as f:
                 f.write(output)
@@ -1917,7 +1918,6 @@ def main():
             print(output)
         # 对于 markdown 模式也需要检查阈值
         if threshold_config:
-            result = analyzer.analyze()
             violations = analyzer.check_thresholds(result)
     else:
         violations = analyzer.print_report()
@@ -1930,4 +1930,7 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except (ValueError, OSError) as error:
+        sys.exit(str(error))

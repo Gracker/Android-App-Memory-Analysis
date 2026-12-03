@@ -21,12 +21,13 @@ ARTIFACT_DEFINITIONS = {
     "memory_limiter_status": ("device-policy", "low", "am memory-limiter status", False),
     "showmap": ("process-pages", "low", "showmap <pid>", True),
     "smaps": ("process-pages", "low", "cat /proc/<pid>/smaps with permission fallbacks", True),
-    "meminfo": ("android-summary", "medium", "dumpsys meminfo -d <package>", True),
-    "gfxinfo": ("rendering", "low", "dumpsys gfxinfo <package>", True),
+    "meminfo": ("android-summary", "medium", "dumpsys meminfo -d <pid>", True),
+    "gfxinfo": ("rendering", "low", "dumpsys gfxinfo <pid>", True),
     "proc_meminfo": ("system-pages", "low", "cat /proc/meminfo", False),
     "zram_swap": ("swap", "low", "/proc/swaps and /sys/block/zram*", False),
-    "dmabuf": ("cross-process-buffers", "low", "DMA-BUF debugfs with permission fallbacks", False),
-    "hprof": ("object-graph", "high", "am dumpheap <package> <file>", True),
+    "process_dmabuf": ("process-buffer-references", "low", "dmabuf_dump <pid>", True),
+    "dmabuf": ("cross-process-buffers", "low", "DMA-BUF debugfs or dmabuf_dump -b", False),
+    "hprof": ("object-graph", "high", "am dumpheap <pid> <file>", True),
 }
 
 
@@ -44,6 +45,8 @@ def build_capture_manifest(
     artifacts = []
     for artifact_type, definition in ARTIFACT_DEFINITIONS.items():
         accounting_domain, perturbation, command, needs_process = definition
+        if artifact_type not in files:
+            continue
         path = Path(files[artifact_type])
         error_key = "{}_error".format(artifact_type)
         if artifact_type in results and path.is_file():
@@ -126,6 +129,8 @@ def _classify_error(path: Path) -> Tuple[str, str]:
     content = path.read_text(encoding="utf-8", errors="replace").lower()
     if "permission denied" in content or "avc: denied" in content:
         return "permission_denied", "collector archived a permission-denied error"
+    if "unable to read" in content or "info not found" in content:
+        return "command_failed", "collector could not read DMA-BUF statistics"
     if "unknown command" in content or "not found" in content:
         return "not_supported", "collector archived an unsupported-command error"
     return "command_failed", "collector archived a command failure"

@@ -7,12 +7,13 @@ import argparse
 import os
 import re
 import sys
-import time
+import uuid
 from datetime import datetime
 
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from tools.hprof_capture import capture_heap
 from tools.android_shell_utils import (
     list_processes_with_adb,
     resolve_pid_with_adb,
@@ -86,64 +87,30 @@ class HprofDumper:
             return None
         os.makedirs(output_dir, exist_ok=True)
             
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:8]
         if package_name:
             hprof_filename = f"{package_name}_{pid}_{timestamp}.hprof"
         else:
             hprof_filename = f"pid_{pid}_{timestamp}.hprof"
         
-        device_path = f"/data/local/tmp/{hprof_filename}"
         local_path = os.path.join(output_dir, hprof_filename)
-        
-        print(f"开始dump进程 {pid} 的内存文件...")
-        
+
+        def shell(command, timeout):
+            return run_adb_shell(self.adb, command, timeout)
+
+        def pull(remote, local, timeout):
+            return run_adb_command(self.adb, ['pull', remote, local], timeout)[1] == 0
+
         try:
-            if package_name:
-                dump_target = package_name
-            else:
-                dump_target = str(pid)
-
-            print(f"执行命令: {self.adb} shell am dumpheap {dump_target} {device_path}")
-            _, dump_code, dump_error = run_adb_shell(
-                self.adb,
-                f'am dumpheap {dump_target} {device_path}',
-                timeout=180,
-            )
-
-            if dump_code != 0:
-                print(f"dump命令执行失败: {dump_error or '无详细错误信息'}")
-                return None
-            
-            print("等待hprof文件生成...")
-            time.sleep(3)
-            
-            _, check_code, _ = run_adb_shell(self.adb, f'ls -la {device_path}', timeout=30)
-            if check_code != 0:
-                print("hprof文件生成失败")
-                return None
-                
-            print(f"hprof文件已生成: {device_path}")
-            
-            print(f"拉取文件到本地: {self.adb} pull {device_path} {local_path}")
-            _, pull_code, pull_error = run_adb_command(
-                self.adb,
-                ['pull', device_path, local_path],
-                timeout=180,
-            )
-
-            if pull_code != 0:
-                print(f"拉取文件失败: {pull_error or '无详细错误信息'}")
-                return None
-            
-            run_adb_shell(self.adb, f'rm {device_path}', timeout=30)
-            
-            print(f"hprof文件已保存到: {local_path}")
-            return local_path
-            
-        except Exception as e:
-            print(f"dump过程中出错: {e}")
+            error = capture_heap(pid, local_path, shell, pull, 180)
+        except (OSError, ValueError) as exc:
+            error = str(exc)
+        if error:
+            print(f"dump 失败: {error}")
             return None
-    
+        print(f"hprof 文件已保存到: {local_path}")
+        return local_path
+
     def list_running_apps(self):
         """列出正在运行的应用进程"""
         if not self.adb_available:

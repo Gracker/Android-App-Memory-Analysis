@@ -295,15 +295,23 @@ class HprofParser:
     def readRecords(self):
         """Read all HPROF records"""
         file_length = os.path.getsize(self.hprof.name)
+        skipped_tags = set()
+        in_segmented_dump = False
+        saw_dump = False
         while self.hprof.tell() < file_length:
             tag = self.readInt(1)
             self.readInt(4)  # time
             length = self.readInt(4)
+            record_end = self.hprof.tell() + length
+            if record_end > file_length:
+                raise ValueError("Truncated HPROF record")
             if tag == self.TAG_STRING:
                 self.readString(length)
             elif tag == self.TAG_LOAD_CLASS:
                 self.readLoadClass(length)
             elif tag in [self.TAG_HEAP_DUMP, self.TAG_HEAP_DUMP_SEGMENT]:
+                saw_dump = True
+                in_segmented_dump = tag == self.TAG_HEAP_DUMP_SEGMENT
                 self.readHeapDumpInternal(length)
             elif tag in [self.TAG_UNLOAD_CLASS, self.TAG_STACK_FRAME, self.TAG_STACK_TRACE,
                         self.TAG_ALLOC_SITES, self.TAG_HEAP_SUMMARY, self.TAG_START_THREAD,
@@ -311,7 +319,18 @@ class HprofParser:
                         self.TAG_CONTROL_SETTINGS]:
                 self.seek(length)
             else:
-                raise Exception('Not supported tag: %d, position: %d' % (tag, self.hprof.tell()))
+                # Top-level records carry a length, so extension payloads are skippable.
+                skipped_tags.add(tag)
+                self.seek(length)
+            if self.hprof.tell() != record_end:
+                raise ValueError(f"Malformed HPROF record 0x{tag:02x}")
+            if tag == self.TAG_HEAP_DUMP_END:
+                in_segmented_dump = False
+        if not saw_dump or in_segmented_dump:
+            raise ValueError("Missing or incomplete HPROF heap dump")
+        if skipped_tags:
+            print("Skipped length-delimited HPROF record(s): " +
+                  ", ".join(f"0x{tag:02x}" for tag in sorted(skipped_tags)), file=sys.stderr)
 
     def readHead(self):
         """Read HPROF file header"""
@@ -320,9 +339,13 @@ class HprofParser:
             b = self.read(1)
             if not b or b == b'\x00':
                 break
+            if len(version_bytes) >= 64:
+                raise ValueError("Invalid HPROF header")
             version_bytes.append(b)
         version = b''.join(version_bytes).decode('utf-8')
         self.size_of_identifier = self.readInt(4)
+        if not version.startswith('JAVA PROFILE 1.0.') or self.size_of_identifier not in (4, 8):
+            raise ValueError("Unsupported HPROF header or identifier size")
         timestamp = self.readInt(8) / 1000
         if self.verbose:
             print("HPROF版本: %s" % (version), file=sys.stderr)
@@ -402,8 +425,7 @@ class HprofParser:
             elif tag == self.HEAP_TAG_PRIMITIVE_ARRAY_NODATA:
                 self.readPrimitiveArrayNoData()
             else:
-                # Unknown tag, try to skip based on known patterns
-                self.seek(self.get_heap_subrecord_length(tag))
+                raise ValueError(f"Unsupported HPROF heap subrecord 0x{tag:02x}")
 
             end = self.hprof.tell()
             available -= end - start
@@ -513,25 +535,6 @@ class HprofParser:
         self.gc_root_types[root_type].append(obj_id)
 
     # ==================== Class and Object Parsing (Phase 1.2, 1.3, 1.4) ====================
-
-    def get_heap_subrecord_length(self, tag):
-        """Get length of unknown heap sub-records"""
-        if tag in [self.HEAP_TAG_ROOT_UNKNOWN, self.HEAP_TAG_ROOT_STICKY_CLASS,
-                   self.HEAP_TAG_ROOT_MONITOR_USED, self.HEAP_TAG_ROOT_INTERNED_STRING,
-                   self.HEAP_TAG_ROOT_FINALIZING, self.HEAP_TAG_ROOT_DEBUGGER,
-                   self.HEAP_TAG_ROOT_REFERENCE_CLEANUP, self.HEAP_TAG_ROOT_VM_INTERNAL,
-                   self.HEAP_TAG_ROOT_UNREACHABLE]:
-            return self.size_of_identifier
-        elif tag == self.HEAP_TAG_ROOT_JNI_GLOBAL:
-            return 2 * self.size_of_identifier
-        elif tag in [self.HEAP_TAG_ROOT_JNI_LOCAL, self.HEAP_TAG_ROOT_JAVA_FRAME,
-                     self.HEAP_TAG_ROOT_THREAD_OBJECT, self.HEAP_TAG_ROOT_JNI_MONITOR]:
-            return self.size_of_identifier + 8
-        elif tag == self.HEAP_TAG_ROOT_NATIVE_STACK or tag == self.HEAP_TAG_ROOT_THREAD_BLOCK:
-            return self.size_of_identifier + 4
-        elif tag == self.HEAP_TAG_HEAP_DUMP_INFO:
-            return 4 + self.size_of_identifier
-        return 0
 
     def readClassDump(self):
         """Read class dump with field definitions (Phase 1.2)"""
@@ -3378,7 +3381,12 @@ class HprofParser:
         return self.readInt(self.size_of_identifier)
 
     def read(self, length):
-        return self.hprof.read(length)
+        if length < 0:
+            raise ValueError("Negative HPROF field length")
+        data = self.hprof.read(length)
+        if len(data) != length:
+            raise EOFError("Truncated HPROF field")
+        return data
 
     def seek(self, length):
         self.hprof.seek(length, 1)
@@ -3465,5 +3473,6 @@ if __name__ == '__main__':
     else:
         # Normal analysis mode
         parser = HprofParser(args.file)
-        parser.parse(args.simple, args.top, args.min_size, args.output,
-                     deep_analysis=not args.no_deep, markdown=args.markdown)
+        if not parser.parse(args.simple, args.top, args.min_size, args.output,
+                            deep_analysis=not args.no_deep, markdown=args.markdown):
+            sys.exit(1)

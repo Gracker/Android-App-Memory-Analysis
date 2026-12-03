@@ -13,7 +13,10 @@ Perfetto 追踪助手
 """
 
 import argparse
-import base64
+import shlex
+import shutil
+import json
+import uuid
 import os
 import re
 import subprocess
@@ -22,7 +25,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Optional, List
+from typing import Optional, List, Tuple
 
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -32,7 +35,8 @@ from tools.android_shell_utils import run_adb_command
 # Perfetto 工具路径
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PERFETTO_TOOLS_DIR = os.path.join(SCRIPT_DIR, 'perfetto-mac-arm64')
-TRACE_PROCESSOR = os.path.join(PERFETTO_TOOLS_DIR, 'trace_processor_shell')
+TRACE_PROCESSOR = (os.environ.get('TRACE_PROCESSOR') or shutil.which('trace_processor_shell')
+                   or shutil.which('trace_processor') or os.path.join(PERFETTO_TOOLS_DIR, 'trace_processor_shell'))
 
 
 @dataclass
@@ -80,7 +84,7 @@ def generate_config(config: PerfettoConfig) -> str:
         lines.append('    target_buffer: 0')
         lines.append('    heapprofd_config {')
         lines.append(f'      sampling_interval_bytes: {config.heapprofd_sampling_interval}')
-        lines.append(f'      process_cmdline: "{config.package}"')
+        lines.append(f'      process_cmdline: {json.dumps(config.package)}')
         if config.heapprofd_all_heaps:
             lines.append('      all_heaps: true')
         lines.append('      shmem_size_bytes: 8388608')
@@ -151,41 +155,20 @@ def generate_config(config: PerfettoConfig) -> str:
     return "\n".join(lines)
 
 
-def run_adb(args: List[str], timeout: int = 60) -> tuple[str, int, str]:
+def run_adb(args: List[str], timeout: int = 60) -> Tuple[str, int, str]:
     return run_adb_command('adb', args, timeout=timeout)
 
 
 def check_device():
     """检查设备连接"""
-    output, return_code, error = run_adb(['devices'], timeout=15)
-    if return_code != 0:
-        print(f"错误: adb devices 执行失败: {error or '无详细错误信息'}")
-        return False
-    lines = output.strip().split('\n')
-    devices = [l for l in lines[1:] if l.strip() and 'device' in l]
-    if not devices:
-        print("错误: 没有检测到 Android 设备")
-        print("请确保设备已连接并启用 USB 调试")
+    output, code, error = run_adb(['get-state'], timeout=15)
+    if code or output.strip() != 'device':
+        print(error or 'Select an authorized device using ANDROID_SERIAL', file=sys.stderr)
         return False
     return True
 
 
-def push_config(config_content: str, remote_path: str = '/data/local/tmp/perfetto_config.pbtxt') -> bool:
-    """推送配置文件到设备"""
-    local_path = '/tmp/perfetto_config.pbtxt'
-    with open(local_path, 'w') as f:
-        f.write(config_content)
-
-    _, return_code, error = run_adb(['push', local_path, remote_path], timeout=30)
-    if return_code != 0:
-        print(f"错误: 推送配置文件失败: {error or '无详细错误信息'}")
-        return False
-
-    run_adb(['shell', f'chmod 644 {remote_path}'], timeout=15)
-    return True
-
-
-def start_trace(config: PerfettoConfig, output_path: str = '/data/misc/perfetto-traces/trace.perfetto', use_root: bool = True) -> bool:
+def start_trace(config: PerfettoConfig, output_path: str = '/data/misc/perfetto-traces/trace.perfetto', use_root: bool = False, detached: bool = False) -> bool:
     """启动 Perfetto 追踪"""
     print(f"正在启动 Perfetto 追踪...")
     print(f"  目标进程: {config.package or '全部'}")
@@ -193,38 +176,15 @@ def start_trace(config: PerfettoConfig, output_path: str = '/data/misc/perfetto-
 
     duration_sec = config.duration_ms // 1000
 
-    # 构建简单命令行参数 (避免配置文件权限问题)
-    # 对于基本的内存追踪，使用预设的 atrace 类别
-    categories = []
-
-    if config.enable_process_stats:
-        categories.append('am')  # Activity Manager
-        categories.append('pm')  # Package Manager
-
-    if config.enable_memory_counters:
-        categories.append('ss')  # System stats
-
-    # 构建 perfetto 命令
-    root_prefix = 'su 0 ' if use_root else ''
-
-    if categories:
-        categories_str = ' '.join(categories)
-        cmd_str = f'{root_prefix}perfetto -o {output_path} -t {duration_sec}s {categories_str}'
-    else:
-        # 只使用 sched 作为最小追踪
-        cmd_str = f'{root_prefix}perfetto -o {output_path} -t {duration_sec}s sched'
-
-    # 如果需要 heapprofd，需要使用配置文件方式
-    if config.enable_heapprofd and config.package:
-        print("注意: heapprofd 需要配置文件方式，尝试使用完整配置...")
-        config_content = generate_config(config)
-
-        # 使用 base64 编码传递配置，避免文件权限问题
-        config_b64 = base64.b64encode(config_content.encode()).decode()
-
-        cmd_str = f'{root_prefix}sh -c \'echo "{config_b64}" | base64 -d | perfetto -c - -o {output_path}\''
-
-    print(f"  命令: {cmd_str}")
+    config_text = generate_config(config)
+    # perfetto reads textproto on stdin. Quote the complete remote shell pipeline for su.
+    command = f"perfetto --txt -c - -o {shlex.quote(output_path)}"
+    if detached:
+        config_text += "\nwrite_into_file: true\n"
+        command += " --detach=android-app-memory-analysis"
+    if use_root:
+        command = "su 0 sh -c " + shlex.quote(command)
+    cmd_str = f"printf %s {shlex.quote(config_text)} | {command}"
     timeout = max(duration_sec + 60, 90)
     stdout, return_code, stderr = run_adb(['shell', cmd_str], timeout=timeout)
     output = stderr or stdout
@@ -232,7 +192,7 @@ def start_trace(config: PerfettoConfig, output_path: str = '/data/misc/perfetto-
     if return_code != 0:
         if use_root:
             print("尝试不使用 root...")
-            return start_trace(config, output_path, use_root=False)
+            return start_trace(config, output_path, use_root=False, detached=detached)
 
         print(f"错误: 启动追踪失败")
         print(f"  输出: {output}")
@@ -258,19 +218,10 @@ def start_trace(config: PerfettoConfig, output_path: str = '/data/misc/perfetto-
 
 def stop_trace() -> bool:
     """停止 Perfetto 追踪"""
-    print("正在停止 Perfetto 追踪...")
-
-    run_adb(['shell', 'pkill -SIGINT perfetto'], timeout=15)
-
-    time.sleep(2)
-
-    output, _, _ = run_adb(['shell', 'pgrep perfetto'], timeout=15)
-    if output.strip():
-        print("警告: Perfetto 进程仍在运行，尝试强制停止...")
-        run_adb(['shell', 'pkill -9 perfetto'], timeout=15)
-
-    print("追踪已停止")
-    return True
+    output, code, error = run_adb(['shell', 'perfetto --attach=android-app-memory-analysis --stop'])
+    if code:
+        print(error or output or 'No active memory capture session', file=sys.stderr)
+    return code == 0
 
 
 def pull_trace(remote_path: str = '/data/local/tmp/trace.perfetto',
@@ -293,7 +244,7 @@ def pull_trace(remote_path: str = '/data/local/tmp/trace.perfetto',
     return local_path
 
 
-def run_trace_query(trace_path: str, sql: str) -> tuple[bool, str]:
+def run_trace_query(trace_path: str, sql: str) -> Tuple[bool, str]:
     """执行 trace_processor SQL 查询"""
     # 使用 -q 参数传递 SQL 查询
     # 创建临时 SQL 文件
@@ -304,7 +255,7 @@ def run_trace_query(trace_path: str, sql: str) -> tuple[bool, str]:
     try:
         cmd = [TRACE_PROCESSOR, trace_path, '-q', sql_file]
         result = subprocess.run(cmd, capture_output=True, text=True)
-        return result.returncode == 0, result.stdout.strip()
+        return result.returncode == 0, (result.stdout if result.returncode == 0 else result.stderr).strip()
     finally:
         os.unlink(sql_file)
 
@@ -313,7 +264,7 @@ def analyze_trace(trace_path: str, query: Optional[str] = None) -> bool:
     """使用 trace_processor 分析 trace 文件"""
     if not os.path.exists(TRACE_PROCESSOR):
         print(f"错误: trace_processor 未找到: {TRACE_PROCESSOR}")
-        print("请确保 perfetto-mac-arm64 目录包含 trace_processor_shell")
+        print("Set TRACE_PROCESSOR or install trace_processor_shell on PATH")
         return False
 
     if not os.path.exists(trace_path):
@@ -321,7 +272,9 @@ def analyze_trace(trace_path: str, query: Optional[str] = None) -> bool:
         return False
 
     # 确保 trace_processor 可执行
-    os.chmod(TRACE_PROCESSOR, 0o755)
+    if not os.access(TRACE_PROCESSOR, os.X_OK):
+        print(f"trace processor is not executable: {TRACE_PROCESSOR}", file=sys.stderr)
+        return False
 
     if query:
         # 执行指定的 SQL 查询
@@ -329,7 +282,7 @@ def analyze_trace(trace_path: str, query: Optional[str] = None) -> bool:
         if success:
             print(output)
         else:
-            print(f"查询失败")
+            print(f"查询失败: {output}", file=sys.stderr)
         return success
 
     # 默认查询: 各种可用数据
@@ -337,7 +290,7 @@ def analyze_trace(trace_path: str, query: Optional[str] = None) -> bool:
         ("追踪概览", """
 SELECT
     'Duration' as metric,
-    CAST((SELECT MAX(ts) - MIN(ts) FROM slice) / 1000000000.0 AS TEXT) || ' seconds' as value
+    CAST((SELECT end_ts - start_ts FROM trace_bounds) / 1000000000.0 AS TEXT) || ' seconds' as value
 UNION ALL
 SELECT
     'Processes' as metric,
@@ -382,6 +335,7 @@ LIMIT 20;
     print(f"文件大小: {os.path.getsize(trace_path) / 1024:.1f} KB")
     print("=" * 60)
 
+    all_queries_ok = True
     for title, sql in default_queries:
         print(f"\n{title}:")
         print("-" * 40)
@@ -394,10 +348,13 @@ LIMIT 20;
                 print(output)
             else:
                 print("(无数据)")
+        elif not success:
+            print(output, file=sys.stderr)
+            all_queries_ok = False
         else:
             print("(无数据)")
 
-    return True
+    return all_queries_ok
 
 
 def interactive_shell(trace_path: str):
@@ -406,7 +363,9 @@ def interactive_shell(trace_path: str):
         print(f"错误: trace_processor 未找到: {TRACE_PROCESSOR}")
         return
 
-    os.chmod(TRACE_PROCESSOR, 0o755)
+    if not os.access(TRACE_PROCESSOR, os.X_OK):
+        print(f"trace processor is not executable: {TRACE_PROCESSOR}", file=sys.stderr)
+        return False
     print(f"启动交互式分析: {trace_path}")
     print("输入 SQL 查询进行分析，输入 .quit 退出")
     os.execv(TRACE_PROCESSOR, [TRACE_PROCESSOR, trace_path])
@@ -532,7 +491,7 @@ def main():
             package=args.package or "",
             duration_ms=parse_duration(args.duration),
         )
-        if not start_trace(config, args.output):
+        if not start_trace(config, args.output, detached=True):
             sys.exit(1)
 
     # 处理 stop 命令
@@ -553,7 +512,8 @@ def main():
     # 处理 analyze 命令
     elif args.command == 'analyze':
         if args.interactive:
-            interactive_shell(args.trace_file)
+            if not interactive_shell(args.trace_file):
+                sys.exit(1)
         else:
             if not analyze_trace(args.trace_file, args.query):
                 sys.exit(1)
@@ -572,7 +532,7 @@ def main():
         )
 
         # 启动追踪 (perfetto 同步运行，会等待 duration 后自动完成)
-        remote_path = '/data/misc/perfetto-traces/trace.perfetto'
+        remote_path = f'/data/misc/perfetto-traces/memory-{uuid.uuid4().hex}.perfetto'
         if not start_trace(config, remote_path):
             sys.exit(1)
 
@@ -581,10 +541,13 @@ def main():
         if not local_path:
             sys.exit(1)
 
+        run_adb(['shell', 'rm', remote_path])
+
         # 可选分析
         if args.analyze and local_path:
             print()
-            analyze_trace(local_path)
+            if not analyze_trace(local_path):
+                sys.exit(1)
 
 
 if __name__ == '__main__':

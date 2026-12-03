@@ -50,7 +50,7 @@ def resolve_hprof_input(file_path, notice_stream=None):
                     if isinstance(chunk, str):
                         chunk = chunk.encode('utf-8')
                     target.write(chunk)
-        except OSError as error:
+        except (OSError, EOFError) as error:
             if os.path.exists(temp_path):
                 os.remove(temp_path)
             print(f"Error: failed to extract HPROF package '{file_path}': {error}")
@@ -103,14 +103,14 @@ def analyze_smaps(file_path):
 
 def analyze_combined_legacy(hprof_file, smaps_file, markdown=False, output=None):
     """Calls the legacy combined analyzer for HPROF + smaps analysis."""
-    resolved_hprof, temp_hprof, temp_sidecar = resolve_hprof_input(hprof_file)
-    if not resolved_hprof or not os.path.exists(resolved_hprof):
-        print(f"Error: HPROF file not found at '{hprof_file}'")
-        sys.exit(1)
     if not os.path.exists(smaps_file):
         print(f"Error: smaps file not found at '{smaps_file}'")
         sys.exit(1)
 
+    resolved_hprof, temp_hprof, temp_sidecar = resolve_hprof_input(hprof_file)
+    if not resolved_hprof or not os.path.exists(resolved_hprof):
+        print(f"Error: HPROF file not found at '{hprof_file}'")
+        sys.exit(1)
     print(f"--- Combined Analysis: HPROF + smaps ---")
     command = [sys.executable, COMBINED_ANALYZER, '-H', resolved_hprof, '-S', smaps_file]
     if markdown:
@@ -135,12 +135,6 @@ def analyze_combined_modern(hprof_file=None, smaps_file=None, meminfo_file=None,
         meminfo_file = meminfo_file or DEMO_MEMINFO
         print("--- Using bundled demo dataset ---")
 
-    resolved_hprof, temp_hprof, temp_sidecar = (None, None, None)
-    if hprof_file:
-        resolved_hprof, temp_hprof, temp_sidecar = resolve_hprof_input(hprof_file)
-    if hprof_file and (not resolved_hprof or not os.path.exists(resolved_hprof)):
-        print(f"Error: HPROF file not found at '{hprof_file}'")
-        sys.exit(1)
     if smaps_file and not os.path.exists(smaps_file):
         print(f"Error: smaps file not found at '{smaps_file}'")
         sys.exit(1)
@@ -151,6 +145,12 @@ def analyze_combined_modern(hprof_file=None, smaps_file=None, meminfo_file=None,
         print("Error: enhanced combined mode requires at least one of --hprof, --smaps, or -p/--pid")
         sys.exit(1)
 
+    resolved_hprof, temp_hprof, temp_sidecar = (None, None, None)
+    if hprof_file:
+        resolved_hprof, temp_hprof, temp_sidecar = resolve_hprof_input(hprof_file)
+    if hprof_file and (not resolved_hprof or not os.path.exists(resolved_hprof)):
+        print(f"Error: HPROF file not found at '{hprof_file}'")
+        sys.exit(1)
     print("--- Enhanced Combined Analysis (meminfo-aware) ---")
     command = [sys.executable, MEMORY_ANALYZER]
     if resolved_hprof:
@@ -172,64 +172,23 @@ def analyze_combined_modern(hprof_file=None, smaps_file=None, meminfo_file=None,
         cleanup_temp_hprof(temp_hprof, temp_sidecar, remove_sidecar=True)
 
 
-def live_dump(package=None, list_apps=False, output_dir='.', skip_hprof=False, analyze=True):
-    """Live dump memory data from connected device."""
-    command = [sys.executable, LIVE_DUMPER]
+def live_dump(package=None, list_apps=False, output_dir='.', skip_hprof=False, analyze=True,
+              adb=None, serial=None, pid=None):
+    from tools.live_dumper import LiveDumper
 
+    dumper = LiveDumper(adb, serial)
+    if not dumper.device_connected:
+        raise SystemExit(1)
     if list_apps:
-        command.append('--list')
-        subprocess.run(command, check=True)
-        return None
-
+        for app_pid, name in dumper.list_running_apps():
+            print(f"{app_pid:<10} {name}")
+        return
     if not package:
-        print("Error: Please specify a package name with --package")
-        sys.exit(1)
-
-    command.extend(['--package', package, '-o', output_dir])
-    if skip_hprof:
-        command.append('--skip-hprof')
-
-    result = subprocess.run(command, capture_output=True, text=True)
-    print(result.stdout)
-    if result.stderr:
-        print(result.stderr, file=sys.stderr)
-
-    if result.returncode != 0:
-        print("Live dump failed")
-        sys.exit(1)
-
-    # 查找生成的目录
-    import glob
-    pattern = os.path.join(output_dir, f"{package}_*")
-    dirs = sorted(glob.glob(pattern), reverse=True)
-    if dirs:
-        dump_dir = dirs[0]
-        print(f"\n数据已保存到: {dump_dir}")
-
-        if analyze:
-            process_status = read_live_dump_process_status(dump_dir)
-            if process_status == 'not_running':
-                print("进程未运行，已跳过 panorama 分析；请查看 exit_info.txt、memory_limiter_status.txt 和 meta.txt。")
-                return dump_dir
-
-            # 使用全景分析器进行深度分析
-            subprocess.run([sys.executable, PANORAMA_ANALYZER, '-d', dump_dir])
-
-        return dump_dir
-    return None
-
-
-def read_live_dump_process_status(dump_dir):
-    """Read ProcessStatus from a live dump meta file, if present."""
-    meta_path = os.path.join(dump_dir, 'meta.txt')
-    if not os.path.exists(meta_path):
-        return None
-
-    with open(meta_path, 'r', encoding='utf-8') as f:
-        for line in f:
-            if line.startswith('ProcessStatus:'):
-                return line.split(':', 1)[1].strip()
-    return None
+        raise SystemExit("Please specify --package")
+    capture = dumper.dump_all(package, output_dir, skip_hprof, pid)
+    if analyze and capture['process_status'] == 'running':
+        analyze_panorama(dump_dir=capture['dump_dir'])
+    return capture['dump_dir']
 
 
 def analyze_meminfo(file_path):
@@ -250,7 +209,7 @@ def analyze_gfxinfo(file_path):
 
 def analyze_panorama(dump_dir=None, meminfo=None, gfxinfo=None, hprof=None, smaps=None,
                      proc_meminfo=None, dmabuf=None, zram_swap=None,
-                     output_json=False, output_markdown=False, output_file=None):
+                     output_json=False, output_markdown=False, output_file=None, process_dmabuf=None):
     """Full panorama analysis with multiple data sources."""
     command = [sys.executable, PANORAMA_ANALYZER]
     resolved_hprof, temp_hprof, temp_sidecar = (hprof, None, None)
@@ -275,6 +234,8 @@ def analyze_panorama(dump_dir=None, meminfo=None, gfxinfo=None, hprof=None, smap
         command.extend(['-P', proc_meminfo])
     if dmabuf:
         command.extend(['-D', dmabuf])
+    if process_dmabuf:
+        command.extend(['--process-dmabuf', process_dmabuf])
     if zram_swap:
         command.extend(['-Z', zram_swap])
 
@@ -333,6 +294,7 @@ def build_ai_evidence_context(args):
         '--pressure-memory': args.pressure_memory,
         '--zram': args.zram,
         '--dmabuf': args.dmabuf,
+        '--process-dmabuf': args.process_dmabuf,
         '--exit-info': args.exit_info,
         '--analysis-report': args.analysis_report,
         '--comparison-report': args.comparison_report,
@@ -414,6 +376,9 @@ def main():
     live_parser.add_argument('-p', '--package', type=str, help='目标应用包名')
     live_parser.add_argument('-o', '--output', type=str, default='.', help='输出目录')
     live_parser.add_argument('--skip-hprof', action='store_true', help='跳过 hprof dump（更快）')
+    live_parser.add_argument('--adb', help='ADB executable')
+    live_parser.add_argument('--serial', help='ADB device serial')
+    live_parser.add_argument('--pid', type=int, help='Select a PID for the named process')
     live_parser.add_argument('--dump-only', action='store_true', help='只 dump 不分析')
 
     # HPROF command
@@ -442,6 +407,7 @@ def main():
     panorama_parser.add_argument('-H', '--hprof', help='HPROF 文件路径')
     panorama_parser.add_argument('-S', '--smaps', help='smaps 文件路径')
     panorama_parser.add_argument('-P', '--proc-meminfo', help='/proc/meminfo 文件路径')
+    panorama_parser.add_argument('--process-dmabuf', help='dmabuf_dump PID output')
     panorama_parser.add_argument('-D', '--dmabuf', help='DMA-BUF debug 文件路径')
     panorama_parser.add_argument('-Z', '--zram-swap', help='zRAM/Swap 数据文件路径')
     panorama_parser.add_argument('--json', action='store_true', help='输出 JSON 格式')
@@ -511,6 +477,7 @@ def main():
     ai_parser.add_argument('--pressure-memory')
     ai_parser.add_argument('-Z', '--zram')
     ai_parser.add_argument('-D', '--dmabuf')
+    ai_parser.add_argument('--process-dmabuf')
     ai_parser.add_argument('--exit-info')
     ai_parser.add_argument('--analysis-report')
     ai_parser.add_argument('--comparison-report')
@@ -538,7 +505,7 @@ def main():
             list_apps=args.list,
             output_dir=args.output,
             skip_hprof=args.skip_hprof,
-            analyze=not args.dump_only
+            adb=args.adb, serial=args.serial, pid=args.pid, analyze=not args.dump_only
         )
     elif args.command == 'hprof':
         extra_args = []
@@ -561,7 +528,7 @@ def main():
             hprof=args.hprof,
             smaps=args.smaps,
             proc_meminfo=args.proc_meminfo,
-            dmabuf=args.dmabuf,
+            dmabuf=args.dmabuf, process_dmabuf=args.process_dmabuf,
             zram_swap=args.zram_swap,
             output_json=args.json,
             output_markdown=args.markdown,
@@ -615,7 +582,7 @@ if __name__ == '__main__':
         main()
     except subprocess.CalledProcessError as e:
         print(f"An error occurred while running the analysis script: {e}", file=sys.stderr)
-        sys.exit(1)
+        sys.exit(e.returncode if e.returncode > 0 else 1)
     except Exception as e:
         print(f"An unexpected error occurred: {e}", file=sys.stderr)
         sys.exit(1)

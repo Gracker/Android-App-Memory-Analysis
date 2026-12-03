@@ -18,6 +18,9 @@ from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
 # Import parsers
+from dmabuf_parser import parse_process_dmabuf
+from smaps_parser import parse_smaps_summary
+from pathlib import Path
 from meminfo_parser import parse_meminfo_file, MeminfoData
 from gfxinfo_parser import parse_gfxinfo_file, GfxinfoData
 
@@ -29,9 +32,12 @@ class MemoryDiff:
     before: float
     after: float
     diff: float
-    diff_percent: float
+    diff_percent: Optional[float]
     unit: str = "MB"
     warning: bool = False
+
+    def percent_text(self):
+        return "n/a" if self.diff_percent is None else f"{self.diff_percent:+.1f}%"
 
 
 @dataclass
@@ -79,6 +85,7 @@ class DiffAnalyzer:
             warning_threshold: 警告阈值（增长百分比）
         """
         self.warning_threshold = warning_threshold
+        self.directories = (before_dir, after_dir)
 
         # 从目录自动查找文件
         if before_dir:
@@ -112,8 +119,8 @@ class DiffAnalyzer:
     def _calc_diff(self, name: str, before: float, after: float, unit: str = "MB") -> MemoryDiff:
         """计算差异"""
         diff = after - before
-        diff_percent = (diff / before * 100) if before > 0 else (100 if after > 0 else 0)
-        warning = diff_percent > self.warning_threshold
+        diff_percent = (diff / before * 100) if before > 0 else (None if after > 0 else 0)
+        warning = diff_percent is not None and diff_percent > self.warning_threshold
         return MemoryDiff(
             name=name,
             before=before,
@@ -127,6 +134,20 @@ class DiffAnalyzer:
     def analyze(self) -> DiffResult:
         """执行对比分析"""
         self.parse_all()
+
+        if not ((self.before_meminfo and self.after_meminfo) or (self.before_gfxinfo and self.after_gfxinfo)):
+            raise ValueError("No matching before/after meminfo or gfxinfo sources")
+        sources = (self.before_meminfo, self.after_meminfo, self.before_gfxinfo, self.after_gfxinfo)
+        names = {source.package_name for source in sources if source and source.package_name}
+        if len(names) > 1:
+            raise ValueError("Cannot compare different processes: " + ", ".join(sorted(names)))
+        for meminfo, gfxinfo in ((self.before_meminfo, self.before_gfxinfo), (self.after_meminfo, self.after_gfxinfo)):
+            if meminfo and gfxinfo and meminfo.pid and gfxinfo.pid and meminfo.pid != gfxinfo.pid:
+                raise ValueError("meminfo and gfxinfo have different PIDs within one capture")
+            if meminfo and not (meminfo.categories or meminfo.total_pss):
+                raise ValueError("No measurable memory data in meminfo")
+            if gfxinfo and not (gfxinfo.package_name or gfxinfo.frame_stats.total_frames):
+                raise ValueError("No recognizable gfxinfo evidence")
 
         result = DiffResult(
             timestamp=datetime.now().isoformat(),
@@ -211,6 +232,14 @@ class DiffAnalyzer:
                                 self.after_gfxinfo.frame_stats.p90_ms, unit="ms")
             )
 
+        captures = ((self.before_meminfo, self.before_gfxinfo), (self.after_meminfo, self.after_gfxinfo))
+        snapshots = [self._graphics_and_pages(directory, mem, gfx)
+                     for directory, (mem, gfx) in zip(self.directories, captures)]
+        before_metrics, after_metrics = snapshots
+        for label, before_value in before_metrics.items():
+            if label in after_metrics:
+                result.memory_diffs.append(self._calc_diff(label, before_value / 1024, after_metrics[label] / 1024))
+
         # 生成警告
         self._generate_warnings(result)
 
@@ -218,6 +247,36 @@ class DiffAnalyzer:
         self._generate_summary(result)
 
         return result
+
+    @staticmethod
+    def _graphics_and_pages(directory, mem, gfx):
+        metrics = {}
+        if gfx:
+            for label, value in (('HWUI GPU', gfx.gpu_total_bytes / 1024 if gfx.gpu_usage_reported else None),
+                                 ('Gralloc imported', gfx.imported_gralloc_kb),
+                                 ('GraphicBufferAllocator', gfx.allocator_estimate_kb)):
+                if value is not None:
+                    metrics[label] = value
+        if not directory:
+            return metrics
+        root = Path(directory)
+        smaps = next((path for path in (root/'smaps.txt', root/'smaps') if path.is_file()), None)
+        if smaps:
+            summary = parse_smaps_summary(smaps)
+            pages = summary['page_metrics']
+            for key, value in pages['observed_kb'].items():
+                if pages['vmas_reporting'][key] == summary['entry_count']:
+                    metrics['smaps ' + key] = value
+        dma = root / 'process_dmabuf.txt'
+        if dma.is_file():
+            pid = next((source.pid for source in (mem, gfx) if source and source.pid), None)
+            if not pid:
+                return metrics
+            summary = parse_process_dmabuf(dma.read_text(encoding='utf-8'), pid)
+            if not summary:
+                raise ValueError("Invalid process DMA-BUF input or mismatched PID")
+            metrics['DMA-BUF referenced'] = summary['referenced_kb']
+        return metrics
 
     def _get_bitmap_count(self, meminfo: MeminfoData) -> int:
         """获取 Bitmap 数量"""
@@ -259,7 +318,7 @@ class DiffAnalyzer:
 
         # 检查 View 增长
         for diff in result.ui_diffs:
-            if diff.name == "Views" and diff.diff_percent > 50:
+            if diff.name == "Views" and diff.diff_percent is not None and diff.diff_percent > 50:
                 warnings.append(f"View 数量大幅增长: {int(diff.diff):+d} 个 ({diff.diff_percent:.1f}%)")
 
     def _generate_summary(self, result: DiffResult):
@@ -272,8 +331,8 @@ class DiffAnalyzer:
 
         if total_diff:
             if total_diff.diff > 0:
-                result.summary = f"内存增长 {total_diff.diff:.2f} MB ({total_diff.diff_percent:.1f}%)"
-                if total_diff.diff_percent > self.warning_threshold:
+                result.summary = f"内存增长 {total_diff.diff:.2f} MB ({total_diff.percent_text()})"
+                if total_diff.warning:
                     result.summary += " ⚠️ 需要关注"
             elif total_diff.diff < 0:
                 result.summary = f"内存减少 {abs(total_diff.diff):.2f} MB ({abs(total_diff.diff_percent):.1f}%)"
@@ -305,7 +364,7 @@ class DiffAnalyzer:
                 arrow = "↑" if diff.diff > 0 else ("↓" if diff.diff < 0 else "→")
                 warn = " ⚠️" if diff.warning else ""
                 print(f"{diff.name:<15} {diff.before:>8.2f} {diff.unit:<3} {diff.after:>8.2f} {diff.unit:<3} "
-                      f"{diff.diff:>+8.2f} {diff.unit:<3} {arrow} {diff.diff_percent:>+6.1f}%{warn}")
+                      f"{diff.diff:>+8.2f} {diff.unit:<3} {arrow} {diff.percent_text():>7}{warn}")
 
         # Bitmap 对比
         if result.bitmap_diffs:
@@ -361,7 +420,7 @@ class DiffAnalyzer:
                 'before': round(diff.before, 2),
                 'after': round(diff.after, 2),
                 'diff': round(diff.diff, 2),
-                'diff_percent': round(diff.diff_percent, 1),
+                'diff_percent': round(diff.diff_percent, 1) if diff.diff_percent is not None else None,
                 'unit': diff.unit,
                 'warning': diff.warning
             }
@@ -442,4 +501,7 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except (OSError, ValueError) as error:
+        sys.exit(str(error))

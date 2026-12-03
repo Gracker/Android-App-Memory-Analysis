@@ -76,7 +76,7 @@ expected = {
     "android-memory-remediate",
 }
 assert context["context_type"] == "android-memory-ai-context"
-assert context["generator"] == {"name": "android-memory-ai", "version": "1.2.0"}
+assert context["generator"] == {"name": "android-memory-ai", "version": "1.3.0"}
 assert set(context["request"]["evaluated_intents"]) == {"native-memory", "regression"}
 assert set(lock["skills"]) == expected
 assert all(lock["skills"][name]["sourceType"] == "git" for name in expected)

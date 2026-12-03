@@ -11,96 +11,60 @@ Android 内存全景 Dump 工具
 - gfxinfo: dumpsys gfxinfo 输出（GPU/Graphics）
 - Android 17: exit-info 与 memory-limiter raw evidence
 
-确保所有数据在同一时间点采集，便于关联分析。
+在同一诊断窗口按顺序采集，并记录各来源结果。
 """
 
 import argparse
 import os
-import subprocess
 import sys
-import time
-import threading
+import re
+import tempfile
 from datetime import datetime
-from concurrent.futures import ThreadPoolExecutor, as_completed
+
 
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from tools.android_shell_utils import (
+    find_adb,
+    process_name,
+    run_adb_command,
     parse_ps_processes,
-    read_dmabuf_with_shell,
     read_smaps_with_shell,
     resolve_pid_with_shell,
+    resolve_process_with_shell,
 )
+from tools.hprof_capture import capture_heap
+from tools.dmabuf_parser import collect_system_dmabuf, parse_process_dmabuf
 from android_memory_ai.capture_manifest import build_capture_manifest, write_capture_manifest
 
 
 class LiveDumper:
     """一键内存数据采集器"""
 
-    def __init__(self, adb_path=None):
-        self.adb = adb_path or self._find_adb()
-        self.device_connected = self._check_device()
+    def __init__(self, adb_path=None, serial=None):
+        self.adb = adb_path or find_adb()
+        self.serial = serial or os.environ.get('ANDROID_SERIAL')
+        serial_value, code, error = self._adb(['get-serialno'], 10)
+        if code == 0 and serial_value.strip() not in ('', 'unknown'):
+            self.serial = serial_value.strip()
+            state, code, error = self._adb(['get-state'], 10)
+            self.device_connected = code == 0 and state.strip() == 'device'
+        else:
+            self.device_connected = False
+        if not self.device_connected:
+            print(error or 'Device unavailable. Use --serial to select an authorized device.', file=sys.stderr)
 
-    def _find_adb(self):
-        """查找 adb 路径"""
-        # 优先使用同目录下的 adb
-        script_dir = os.path.dirname(os.path.abspath(__file__))
-        local_adb = os.path.join(script_dir, 'adb')
-        if os.path.exists(local_adb):
-            return local_adb
-
-        # 尝试系统 PATH
-        try:
-            result = subprocess.run(['which', 'adb'], capture_output=True, text=True)
-            if result.returncode == 0:
-                return result.stdout.strip()
-        except:
-            pass
-
-        # 默认
-        return 'adb'
-
-    def _check_device(self):
-        """检查设备连接状态"""
-        try:
-            result = subprocess.run(
-                [self.adb, 'devices'],
-                capture_output=True, text=True, timeout=10
-            )
-            lines = result.stdout.strip().split('\n')
-            # 跳过第一行 "List of devices attached"
-            devices = [l for l in lines[1:] if l.strip() and 'device' in l]
-            return len(devices) > 0
-        except Exception as e:
-            print(f"检查设备连接失败: {e}")
-            return False
+    def _adb(self, args, timeout):
+        target = ['-s', self.serial] if self.serial else []
+        return run_adb_command(self.adb, target + args, timeout)
 
     def _adb_shell(self, cmd, timeout=30):
-        """执行 adb shell 命令"""
-        try:
-            result = subprocess.run(
-                [self.adb, 'shell', cmd],
-                capture_output=True, text=True, timeout=timeout
-            )
-            return result.stdout, result.returncode
-        except subprocess.TimeoutExpired:
-            return "", -1
-        except Exception as e:
-            return str(e), -1
+        output, code, error = self._adb_shell_full(cmd, timeout)
+        return output or error, code
 
     def _adb_shell_full(self, cmd, timeout=30):
-        """执行 adb shell 命令并保留 stderr，适合归档 raw evidence。"""
-        try:
-            result = subprocess.run(
-                [self.adb, 'shell', cmd],
-                capture_output=True, text=True, timeout=timeout
-            )
-            return result.stdout or "", result.returncode, result.stderr or ""
-        except subprocess.TimeoutExpired:
-            return "", -1, f"timeout ({timeout}s)"
-        except Exception as e:
-            return "", -1, str(e)
+        return self._adb(['shell', cmd], timeout)
 
     def _adb_shell_with_error_output(self, cmd, timeout=30):
         """Adapt full shell results for fallback readers without discarding stderr."""
@@ -109,19 +73,11 @@ class LiveDumper:
 
     def _adb_pull(self, remote_path, local_path, timeout=60):
         """拉取文件到本地"""
-        try:
-            result = subprocess.run(
-                [self.adb, 'pull', remote_path, local_path],
-                capture_output=True, text=True, timeout=timeout
-            )
-            return result.returncode == 0
-        except Exception as e:
-            print(f"拉取文件失败: {e}")
-            return False
+        _, code, _ = self._adb(['pull', remote_path, local_path], timeout)
+        return code == 0
 
-    def get_pid(self, package_name):
-        """获取应用 PID"""
-        return resolve_pid_with_shell(self._adb_shell, package_name)
+    def get_pid(self, package_name, selected_pid=None):
+        return resolve_pid_with_shell(self._adb_shell, package_name, selected_pid)
 
     def _write_artifact(self, output_path, content):
         with open(output_path, 'w', encoding='utf-8') as f:
@@ -215,7 +171,7 @@ class LiveDumper:
             if '.' not in process_name:
                 continue
 
-            is_user_app = user.startswith('u0_a') or user.startswith('u10_a')
+            is_user_app = re.fullmatch(r'u\d+_a\d+', user)
             if is_user_app:
                 apps.append((pid, process_name))
             else:
@@ -233,8 +189,13 @@ class LiveDumper:
         self._write_collection_error(error_path, command, error or output)
         return False
 
-    def dump_smaps(self, pid, output_path, error_path=None):
+    def dump_smaps(self, pid, output_path, error_path=None, package=None):
         """Dump smaps"""
+        if package:
+            out, code, _ = self._adb_shell_full(f'run-as {package} cat /proc/{pid}/smaps', 60)
+            if code == 0 and out.strip():
+                self._write_artifact(output_path, out)
+                return True
         output, error = read_smaps_with_shell(
             self._adb_shell_with_error_output,
             pid,
@@ -246,27 +207,16 @@ class LiveDumper:
         self._write_collection_error(error_path, f'cat /proc/{pid}/smaps', error)
         return False
 
-    def dump_meminfo(self, package_name, output_path, error_path=None):
-        """Dump detailed dumpsys meminfo."""
-        command = f'dumpsys meminfo -d {package_name}'
-        output, ret, error = self._adb_shell_full(command, timeout=30)
-        if ret == 0 and output.strip():
+    def dump_process_report(self, command, marker, pid, package, output_path, error_path):
+        output, code, error = self._adb_shell_full(command, timeout=30)
+        identities = re.findall(marker + r' (\d+) \[([^\]]+)\]', output, re.I)
+        if code == 0 and identities == [(str(pid), package)]:
             self._write_artifact(output_path, output)
             return True
-        self._write_collection_error(error_path, command, error or output)
+        self._write_collection_error(error_path, command, error or 'Expected process identity missing from report')
         return False
 
-    def dump_gfxinfo(self, package_name, output_path, error_path=None):
-        """Dump dumpsys gfxinfo"""
-        command = f'dumpsys gfxinfo {package_name}'
-        output, ret, error = self._adb_shell_full(command, timeout=30)
-        if ret == 0 and output.strip():
-            self._write_artifact(output_path, output)
-            return True
-        self._write_collection_error(error_path, command, error or output)
-        return False
-
-    def dump_zram_swap(self, output_path):
+    def dump_zram_swap(self, output_path, error_path=None):
         """
         Dump zRAM/Swap 信息
         
@@ -281,7 +231,8 @@ class LiveDumper:
         # 采集 /proc/swaps
         lines.append("===== /proc/swaps =====")
         output, ret = self._adb_shell('cat /proc/swaps')
-        if ret == 0:
+        observed = ret == 0 and 'Filename' in output
+        if observed:
             lines.append(output.strip())
         else:
             lines.append("# 无法读取 /proc/swaps")
@@ -297,7 +248,8 @@ class LiveDumper:
                 
                 # disksize
                 ds_output, ds_ret = self._adb_shell(f'cat /sys/block/{device}/disksize')
-                if ds_ret == 0:
+                if ds_ret == 0 and ds_output.strip().isdigit():
+                    observed = True
                     lines.append(f"disksize: {ds_output.strip()}")
                 
                 # mm_stat (新版本内核)
@@ -321,6 +273,9 @@ class LiveDumper:
             lines.append("# 未检测到 zRAM 设备")
         
         # 写入文件
+        if not observed:
+            self._write_collection_error(error_path, '/proc/swaps and zram disksize', 'No readable swap statistics')
+            return False
         content = '\n'.join(lines)
         self._write_artifact(output_path, content)
         
@@ -328,18 +283,23 @@ class LiveDumper:
 
     def dump_dmabuf(self, output_path, error_path=None):
         """Dump DMA-BUF debugfs information when the device exposes it."""
-        output, error = read_dmabuf_with_shell(
-            self._adb_shell_with_error_output,
-            timeout=60,
-        )
+        output, error = collect_system_dmabuf(self._adb_shell_full)
         if output:
             self._write_artifact(output_path, output)
             return True
-        self._write_collection_error(
-            error_path,
-            'cat /sys/kernel/debug/dma_buf/bufinfo',
-            error,
-        )
+        self._write_collection_error(error_path, 'DMA-BUF debugfs / dmabuf_dump -b', error)
+        return False
+
+    def dump_process_dmabuf(self, pid, package, output_path, error_path):
+        command = f'dmabuf_dump {pid}'
+        errors = []
+        for attempt in (command, f'run-as {package} {command}', f"su -c '{command}'", f'su 0 {command}'):
+            output, code, stderr = self._adb_shell_full(attempt, 30)
+            if code == 0 and parse_process_dmabuf(output, pid):
+                self._write_artifact(output_path, output)
+                return True
+            errors.append(stderr.strip() or output.strip()[:200] or 'No per-process totals')
+        self._write_collection_error(error_path, command, '\n'.join(errors))
         return False
 
     def dump_proc_meminfo(self, output_path, error_path=None):
@@ -371,47 +331,14 @@ class LiveDumper:
                 f.write(f"  {name}: {os.path.basename(path)} ({size} bytes)\n")
 
     def dump_hprof(self, package_name, output_path, timeout=120, error_path=None):
-        """Dump hprof (Java 堆)"""
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        device_path = f'/data/local/tmp/dump_{timestamp}.hprof'
+        pid = int(package_name) if str(package_name).isdigit() else self.get_pid(package_name)
+        error = (capture_heap(pid, output_path, self._adb_shell_full, self._adb_pull, timeout)
+                 if pid else 'Target process not running')
+        if error:
+            self._write_collection_error(error_path, 'am dumpheap <pid>', error)
+        return error is None
 
-        # 执行 dumpheap
-        command = f'am dumpheap {package_name} {device_path}'
-        output, ret, error = self._adb_shell_full(command, timeout=timeout)
-        if ret != 0:
-            self._write_collection_error(error_path, command, error or output)
-            return False
-
-        # 等待文件生成
-        print("  等待 hprof 文件生成...")
-        time.sleep(5)
-
-        # 检查文件是否存在
-        output, ret = self._adb_shell(f'ls -la {device_path}')
-        if ret != 0 or 'No such file' in output:
-            print("  hprof 文件生成失败")
-            self._write_collection_error(
-                error_path,
-                command,
-                output or 'device heap dump file was not created',
-            )
-            return False
-
-        # 拉取文件
-        if not self._adb_pull(device_path, output_path, timeout=120):
-            print("  拉取 hprof 文件失败")
-            self._write_collection_error(
-                error_path,
-                f'adb pull {device_path}',
-                'adb pull failed',
-            )
-            return False
-
-        # 清理设备文件
-        self._adb_shell(f'rm {device_path}')
-        return True
-
-    def dump_all(self, package_name, output_dir, skip_hprof=False):
+    def dump_all(self, package_name, output_dir, skip_hprof=False, selected_pid=None):
         """
         一键 Dump 所有内存数据
 
@@ -427,10 +354,14 @@ class LiveDumper:
             print("错误: 未检测到已连接的设备")
             return None
 
+        process_name(package_name)
+        pid, actual_name = resolve_process_with_shell(self._adb_shell, package_name, selected_pid)
+        app_package = package_name.split(':')[0]
+        package_name = actual_name or package_name
         # 创建输出目录
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        dump_dir = os.path.join(output_dir, f"{package_name}_{timestamp}")
-        os.makedirs(dump_dir, exist_ok=True)
+        os.makedirs(output_dir, exist_ok=True)
+        dump_dir = tempfile.mkdtemp(prefix=f"{package_name}_{timestamp}_", dir=output_dir)
 
         # 定义输出文件路径
         files = {
@@ -458,7 +389,10 @@ class LiveDumper:
             'proc_meminfo': os.path.join(dump_dir, 'proc_meminfo.txt'),
             'proc_meminfo_error': os.path.join(dump_dir, 'proc_meminfo.err'),
             'zram_swap': os.path.join(dump_dir, 'zram_swap.txt'),
+            'zram_swap_error': os.path.join(dump_dir, 'zram_swap.err'),
             'dmabuf': os.path.join(dump_dir, 'dmabuf_debug.txt'),
+            'process_dmabuf': os.path.join(dump_dir, 'process_dmabuf.txt'),
+            'process_dmabuf_error': os.path.join(dump_dir, 'process_dmabuf.err'),
             'dmabuf_error': os.path.join(dump_dir, 'dmabuf_debug.err'),
             'manifest': os.path.join(dump_dir, 'manifest.json'),
         }
@@ -471,10 +405,9 @@ class LiveDumper:
         results.update(self.dump_device_context(files))
 
         print("\n[context] Dumping package and Android 17 memory-limiter evidence...")
-        results.update(self.dump_package_context(package_name, files))
+        results.update(self.dump_package_context(app_package, files))
 
         # 获取 PID
-        pid = self.get_pid(package_name)
         if not pid:
             print(f"\n警告: 应用 {package_name} 当前未运行")
             print("已保留设备元信息、进程列表、exit-info 和 memory-limiter 状态用于排查最近一次退出。")
@@ -504,7 +437,7 @@ class LiveDumper:
             print("  -> 失败或无权限")
 
         print("\n[2/8] Dumping smaps...")
-        if self.dump_smaps(pid, files['smaps'], files['smaps_error']):
+        if self.dump_smaps(pid, files['smaps'], files['smaps_error'], package_name.split(':')[0]):
             results['smaps'] = files['smaps']
             print(f"  -> {os.path.basename(files['smaps'])}")
         else:
@@ -512,7 +445,7 @@ class LiveDumper:
             print("  -> 失败")
 
         print("\n[3/8] Dumping meminfo -d...")
-        if self.dump_meminfo(package_name, files['meminfo'], files['meminfo_error']):
+        if self.dump_process_report(f'dumpsys meminfo -d {pid}', 'MEMINFO in pid', pid, package_name, files['meminfo'], files['meminfo_error']):
             results['meminfo'] = files['meminfo']
             print(f"  -> {os.path.basename(files['meminfo'])}")
         else:
@@ -520,7 +453,7 @@ class LiveDumper:
             print("  -> 失败")
 
         print("\n[4/8] Dumping gfxinfo...")
-        if self.dump_gfxinfo(package_name, files['gfxinfo'], files['gfxinfo_error']):
+        if self.dump_process_report(f'dumpsys gfxinfo {pid}', 'Graphics info for pid', pid, package_name, files['gfxinfo'], files['gfxinfo_error']):
             results['gfxinfo'] = files['gfxinfo']
             print(f"  -> {os.path.basename(files['gfxinfo'])}")
         else:
@@ -536,10 +469,11 @@ class LiveDumper:
             print("  -> 失败")
 
         print("\n[6/8] Dumping zRAM/Swap...")
-        if self.dump_zram_swap(files['zram_swap']):
+        if self.dump_zram_swap(files['zram_swap'], files['zram_swap_error']):
             results['zram_swap'] = files['zram_swap']
             print(f"  -> {os.path.basename(files['zram_swap'])}")
         else:
+            self._preserve_error_result(results, files, 'zram_swap')
             print("  -> 失败或无 zRAM")
 
         print("\n[7/8] Dumping DMA-BUF...")
@@ -550,11 +484,16 @@ class LiveDumper:
             self._preserve_error_result(results, files, 'dmabuf')
             print("  -> 失败或无权限")
 
+        if self.dump_process_dmabuf(pid, package_name.split(':')[0], files['process_dmabuf'], files['process_dmabuf_error']):
+            results['process_dmabuf'] = files['process_dmabuf']
+        else:
+            self._preserve_error_result(results, files, 'process_dmabuf')
+
         # hprof 最后 dump（耗时较长）
         if not skip_hprof:
             print("\n[8/8] Dumping hprof (这可能需要较长时间)...")
             if self.dump_hprof(
-                package_name,
+                pid,
                 files['hprof'],
                 error_path=files['hprof_error'],
             ):
@@ -568,7 +507,7 @@ class LiveDumper:
 
         print("\n" + "=" * 50)
         print(f"采集完成! 文件保存在: {dump_dir}")
-        primary_keys = ['showmap', 'smaps', 'meminfo', 'gfxinfo', 'proc_meminfo', 'zram_swap', 'dmabuf']
+        primary_keys = ['showmap', 'smaps', 'meminfo', 'gfxinfo', 'proc_meminfo', 'zram_swap', 'dmabuf', 'process_dmabuf']
         if not skip_hprof:
             primary_keys.append('hprof')
         primary_successes = sum(1 for key in primary_keys if key in results)
@@ -622,9 +561,11 @@ def main():
     parser.add_argument('--adb', type=str,
                         help='指定 adb 路径')
 
+    parser.add_argument('--serial', help='ADB device serial')
+    parser.add_argument('--pid', type=int, help='Select a PID when a process name is shared')
     args = parser.parse_args()
 
-    dumper = LiveDumper(adb_path=args.adb)
+    dumper = LiveDumper(adb_path=args.adb, serial=args.serial)
 
     if not dumper.device_connected:
         print("错误: 未检测到已连接的 Android 设备")
@@ -656,7 +597,7 @@ def main():
     results = dumper.dump_all(
         args.package,
         args.output,
-        skip_hprof=args.skip_hprof
+        skip_hprof=args.skip_hprof, selected_pid=args.pid
     )
 
     if results:

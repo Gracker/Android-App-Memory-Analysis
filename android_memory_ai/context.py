@@ -377,7 +377,8 @@ def _build_accounting_ledger(
         return {
             "status": "invalid",
             "reason": "accounting-ledger-build-failed",
-            "error": str(error),
+            "error": "Unable to read or parse accounting sources",
+            "error_type": type(error).__name__,
             "meminfo_artifact_ids": [meminfo.artifact_id],
             "smaps_artifact_ids": [smaps.artifact_id] if smaps else [],
         }

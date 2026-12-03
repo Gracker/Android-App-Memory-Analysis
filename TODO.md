@@ -1,5 +1,7 @@
 # Android 内存分析工具 TODO
 
+本轮审查、现有能力边界和下一阶段验收见[公开版架构复查](docs/zh/architecture-review-1.4.md)。下方保留历史项目计划。
+
 ## 已完成功能
 
 - [x] **一键 Dump**: 从设备采集 meminfo/gfxinfo/hprof/smaps
@@ -7,7 +9,7 @@
 - [x] **HPROF 分析**: Java 堆对象分析、泄漏检测、引用链追踪
 - [x] **SMAPS 分析**: Native 内存映射分析（支持 Android 4.0-17+ / API 37）
 - [x] **Bitmap 关联**: Java Bitmap 对象与 Native 像素内存关联
-- [x] **Native 追踪**: 可追踪 vs 未追踪 Native 内存分析
+- [x] **Native 追踪**: 分别报告 Native Heap PSS 和已列出的分配
 - [x] **Android 16 / API 36 Demo 适配**: compile/target SDK 36、edge-to-edge、16 KB page size Native 对齐
 - [x] **Android 17 / API 37 兼容**: compile/target SDK 37、memory-limiter 证据采集、smaps 全景分析、`.hprof.gz` 样本 fallback
 
@@ -275,7 +277,7 @@ python3 analyze.py panorama -d ./dump --json  # 输出到 stdout
 **Action Items**:
 - [x] 在 `panorama_analyzer.py` 添加阈值配置
 - [x] 支持命令行参数设置阈值
-- [x] 检查: PSS、Java Heap、Native Heap、Graphics、Native 未追踪比例、卡顿率、View 数量、Activity 数量、Bitmap 数量/大小
+- [x] 检查: PSS、Java Heap、Native Heap、Graphics、卡顿率、View 数量、Activity 数量、Bitmap 数量/大小
 - [x] 返回非零 exit code 当超过阈值 (WARNING=1, ERROR=2)
 
 **用法**:
@@ -288,7 +290,6 @@ python3 tools/panorama_analyzer.py -d ./dump --threshold-pss 300 --threshold-vie
 --threshold-java-heap MB     # Java Heap 阈值
 --threshold-native-heap MB   # Native Heap 阈值
 --threshold-graphics MB      # Graphics 阈值
---threshold-native-untracked %  # Native 未追踪比例阈值
 --threshold-janky %          # 卡顿率阈值
 --threshold-views N          # View 数量阈值
 --threshold-activities N     # Activity 数量阈值

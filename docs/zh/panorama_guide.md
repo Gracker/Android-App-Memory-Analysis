@@ -6,7 +6,7 @@
 
 1. **逐行对账 meminfo 与 smaps**：保留每个 meminfo 字段，并附加同类 smaps PSS/SwapPss 与映射证据
 2. **关联 Java 和 Native 内存**：例如，将 Java Bitmap 对象与其 Native 像素内存关联
-3. **追踪 Native 内存分配**：区分可追踪和未追踪的 Native 内存
+3. **追踪 Native 内存分配**：分别查看 Native Heap PSS 和已列出的分配大小
 4. **整合 GPU/图形内存**：包括 GraphicBuffer 和 GPU 缓存
 5. **系统内存上下文**：分析系统内存压力和 Swap/zRAM 使用情况
 6. **DMA-BUF 分析**：追踪 GPU、Camera、Display 等硬件缓冲区内存
@@ -115,7 +115,6 @@ python3 tools/panorama_analyzer.py -d ./dump \
 | `--threshold-java-heap` | Java Heap 阈值 | MB |
 | `--threshold-native-heap` | Native Heap 阈值 | MB |
 | `--threshold-graphics` | Graphics 阈值 | MB |
-| `--threshold-native-untracked` | Native 未追踪比例阈值 | % |
 | `--threshold-janky` | 卡顿率阈值 | % |
 | `--threshold-views` | View 数量阈值 | 个 |
 | `--threshold-activities` | Activity 数量阈值 | 个 |
@@ -257,35 +256,9 @@ DMA-BUF 是 Linux 内核的跨设备内存共享机制，在 Android 中用于�
    - 视频/相机预览缓冲区
    - 硬件加速渲染缓冲区
 
-### Native 内存追踪
+### Native 分配
 
-```
-📈 Native 内存追踪:
-------------------------------
-  可追踪 Native:        28.45 MB (83.2%)
-  未追踪 Native:         5.76 MB (16.8%)
-```
-
-#### 可追踪 Native 内存
-
-包括：
-- Bitmap (malloced + nonmalloced)
-- Other malloced allocations
-- Other nonmalloced allocations
-
-这些内存可以在 `dumpsys meminfo` 的 Native Allocations 部分看到。
-
-#### 未追踪 Native 内存
-
-计算公式：`未追踪 = Native Heap - 可追踪部分`
-
-可能来源：
-- 第三方 Native 库
-- JNI 代码中的直接分配
-- 系统库分配
-- 内存泄漏
-
-**重要警告**：如果未追踪的 Native 内存占比过高（>30%），需要重点关注！
+Native Heap 详细行记录进程页的 PSS。Native Allocations 记录部分对象的分配大小。报告分别展示两项观测，覆盖率返回 null。定位分配方需要符号化调用栈。
 
 ### UI 资源统计
 
@@ -327,17 +300,6 @@ DMA-BUF 是 Linux 内核的跨设备内存共享机制，在 Android 中用于�
 ## 异常检测
 
 全景分析会自动检测以下异常：
-
-### 1. Native 内存异常
-
-```
-⚠️ 未追踪的 Native 内存较大 (5.76 MB, 16.8%)
-   可能原因:
-   - 第三方 Native 库分配
-   - JNI 直接分配
-   - 内存泄漏
-   建议: 使用 Native 内存分析工具（如 AddressSanitizer）进行排查
-```
 
 ### 2. UI 资源异常
 
@@ -407,22 +369,14 @@ DMA-BUF 是 Linux 内核的跨设备内存共享机制，在 Android 中用于�
 
 ## 常见问题
 
-### Q: 为什么 smaps 需要 Root？
+### 量产设备能采集 smaps 吗？
 
-A: `/proc/<pid>/smaps` 文件需要特权权限才能读取。但即使没有 smaps，meminfo + gfxinfo 仍然能提供足够的信息进行有效分析。
+目标应用可调试时，live 会尝试用 run-as 以应用身份读取。其他进程的访问取决于设备策略和 shell 权限，实际结果记录在 manifest.json。
 
 ### Q: hprof dump 失败怎么办？
 
 A: 确保应用是 debuggable 的，或者设备已 Root。也可以使用 `--skip-hprof` 跳过 hprof dump，使用快速模式分析。
 
-### Q: 如何解读"未追踪 Native 内存"？
-
-A: 未追踪的 Native 内存是指在 meminfo 的 Native Allocations 中没有记录的部分。通常来自：
-- 第三方库
-- 直接使用 mmap 分配的内存
-- 系统分配
-
-如果这部分内存持续增长，可能存在 Native 内存泄漏。
 
 ## 对比分析
 

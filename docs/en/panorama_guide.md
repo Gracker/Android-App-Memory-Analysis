@@ -6,7 +6,7 @@ Panorama Analysis is the core feature of this toolkit, providing deep insights i
 
 1. **Reconcile meminfo and smaps row by row**: Preserve every meminfo field and attach comparable smaps PSS/SwapPss and mapping evidence
 2. **Correlate Java and Native memory**: e.g., link Java Bitmap objects to their Native pixel memory
-3. **Track Native memory allocations**: Distinguish between tracked and untracked Native memory
+3. **Track Native memory allocations**: Inspect Native Heap PSS and listed allocation sizes
 4. **Integrate GPU/Graphics memory**: Including GraphicBuffer and GPU cache
 5. **System memory context**: Analyze system memory pressure and Swap/zRAM usage
 6. **DMA-BUF analysis**: Track hardware buffer memory for GPU, Camera, Display, etc.
@@ -115,7 +115,6 @@ python3 tools/panorama_analyzer.py -d ./dump \
 | `--threshold-java-heap` | Java Heap threshold | MB |
 | `--threshold-native-heap` | Native Heap threshold | MB |
 | `--threshold-graphics` | Graphics threshold | MB |
-| `--threshold-native-untracked` | Native untracked ratio threshold | % |
 | `--threshold-janky` | Jank rate threshold | % |
 | `--threshold-views` | View count threshold | count |
 | `--threshold-activities` | Activity count threshold | count |
@@ -264,40 +263,9 @@ GraphicBuffer: 12 / 12.45 MB
    - Video/camera preview buffers
    - Hardware-accelerated rendering buffers
 
-### Native Memory Tracking
+### Native allocations
 
-```
-────────────────────────────────────────
-[ Native Memory Tracking ]
-────────────────────────────────────────
-Native Heap PSS: 44.76 MB
-  - Tracked: 39.00 MB (87.1%)
-    - Bitmap: 18.37 MB
-    - Other malloced: 15.43 MB
-    - Other nonmalloced: 5.20 MB
-  - Untracked: 5.76 MB (12.9%)
-```
-
-#### Tracked Native Memory
-
-Includes:
-- Bitmap (malloced + nonmalloced)
-- Other malloced allocations
-- Other nonmalloced allocations
-
-This memory can be seen in the Native Allocations section of `dumpsys meminfo`.
-
-#### Untracked Native Memory
-
-Formula: `Untracked = Native Heap - Tracked portion`
-
-Possible sources:
-- Third-party Native libraries
-- Direct allocations in JNI code
-- System library allocations
-- Memory leaks
-
-**Important Warning**: If untracked Native memory is too high (>30%), it needs attention!
+The detailed Native Heap row measures proportional resident pages. Native Allocations lists allocated object sizes. The report preserves both observations and leaves tracking coverage unavailable. Use symbolized allocation profiles to investigate owners.
 
 ### UI Resource Statistics
 
@@ -334,13 +302,6 @@ Frame Latency: p50=8ms | p90=16ms
 ## Anomaly Detection
 
 Panorama analysis automatically detects the following anomalies:
-
-### 1. Native Memory Anomaly
-
-```
-[!!] UNTRACKED_NATIVE: 44.8 MB untracked Native memory
-    -> Use malloc_debug or ASan to detect Native memory allocations
-```
 
 ### 2. UI Resource Anomaly
 
@@ -435,22 +396,14 @@ Diff analysis shows:
 
 ## FAQ
 
-### Q: Why does smaps require Root?
+### How can I capture smaps on a production device?
 
-A: The `/proc/<pid>/smaps` file requires privileged permissions to read. However, even without smaps, meminfo + gfxinfo can still provide sufficient information for effective analysis.
+For a debuggable app, live capture tries run-as with the package UID. Access to other processes depends on device policy and shell privileges. Check manifest.json for the individual capture outcomes.
 
 ### Q: What if hprof dump fails?
 
 A: Ensure the application is debuggable or the device is rooted. You can also use `--skip-hprof` to skip hprof dump and use quick mode analysis.
 
-### Q: How to interpret "untracked Native memory"?
-
-A: Untracked Native memory refers to the portion not recorded in meminfo's Native Allocations. It usually comes from:
-- Third-party libraries
-- Memory allocated directly using mmap
-- System allocations
-
-If this portion keeps growing, there may be a Native memory leak.
 
 ## References
 

@@ -13,11 +13,11 @@ import subprocess
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from tools.android_shell_utils import read_smaps_with_adb
+from tools.android_shell_utils import find_adb, read_smaps_with_adb
 from tools.hprof_parser import HprofParser
 from tools import smaps_parser
 from tools.meminfo_parser import parse_meminfo_file
-from tools.accounting_ledger import build_accounting_ledger, render_ledger_text
+from tools.accounting_ledger import build_accounting_ledger, is_memtrack_row, render_ledger_text
 
 class MemoryAnalyzer:
     def __init__(self):
@@ -55,8 +55,9 @@ class MemoryAnalyzer:
         print(f"正在分析SMAPS文件: {smaps_file}")
         
         try:
-            smaps_parser.parse_smaps(smaps_file)
             self.smaps_summary = smaps_parser.parse_smaps_summary(smaps_file)
+            if not self.smaps_summary["entry_count"]:
+                raise ValueError("No smaps VMAs found")
             aggregates = self.smaps_summary.get("aggregates", {})
             pss_by_type_id = {
                 row["type_id"]: row["pss_kb"]
@@ -67,7 +68,7 @@ class MemoryAnalyzer:
                 'pss_by_type': {},
                 'swap_pss_by_type': {},
                 'total_pss': {},
-                'total_memory_kb': sum(smaps_parser.pssSum_count),
+                'total_memory_kb': self.smaps_summary['total_pss_kb'],
                 'native_heap_kb': aggregates.get("native_heap_kb", 0),
                 'dalvik_heap_kb': aggregates.get("dalvik_heap_kb", 0),
                 'native_code_kb': pss_by_type_id.get(
@@ -77,17 +78,14 @@ class MemoryAnalyzer:
             }
             
             # 详细分类数据
-            for type_name, pss_val, swap_val, total_val in zip(
-                smaps_parser.pss_type,
-                smaps_parser.pss_count,
-                smaps_parser.swapPss_count,
-                smaps_parser.pssSum_count,
-            ):
-                if total_val > 0:
-                    self.smaps_data['pss_by_type'][type_name] = pss_val
-                    self.smaps_data['swap_pss_by_type'][type_name] = swap_val
-                    self.smaps_data['total_pss'][type_name] = total_val
-            
+            for row in self.smaps_summary['by_type']:
+                if row['pss_kb'] == 0:
+                    continue
+                name = row['type']
+                self.smaps_data['pss_by_type'][name] = row['pss_kb']
+                self.smaps_data['swap_pss_by_type'][name] = row['swap_pss_kb']
+                self.smaps_data['total_pss'][name] = row['pss_kb']
+
             print("✓ SMAPS文件分析完成")
             return True
             
@@ -120,7 +118,8 @@ class MemoryAnalyzer:
                 'gfx_dev_kb': category_pss_kb.get('Gfx dev', 0),
                 'memtrack_egl_kb': memtrack_egl_kb,
                 'memtrack_gl_kb': memtrack_gl_kb,
-                'memtrack_total_kb': memtrack_egl_kb + memtrack_gl_kb,
+                'memtrack_graphics_kb': memtrack_egl_kb + memtrack_gl_kb,
+                'memtrack_total_kb': sum(value for name, value in category_pss_kb.items() if is_memtrack_row(name)),
             }
             print("✓ meminfo文件分析完成")
             return True
@@ -128,6 +127,10 @@ class MemoryAnalyzer:
         except Exception as e:
             print(f"✗ meminfo文件分析失败: {e}")
             return False
+
+    def _graphics_total_kb(self, smaps_metrics):
+        graphics_mtrack = self.meminfo_data['memtrack_graphics_kb'] if self.meminfo_data else 0
+        return smaps_metrics['graphics_smaps_total_kb'] + graphics_mtrack
 
     def _sum_smaps_types(self, *type_names):
         """按分类名汇总SMAPS中的PSS(kB)"""
@@ -237,7 +240,7 @@ class MemoryAnalyzer:
         if self.meminfo_data and self.meminfo_data.get('native_heap_kb', 0) > 0:
             effective_native_heap_kb = self.meminfo_data['native_heap_kb']
 
-        graphics_total_kb = smaps_metrics['graphics_smaps_total_kb'] + memtrack_total_kb
+        graphics_total_kb = self._graphics_total_kb(smaps_metrics)
         total_memory_mb = total_memory_kb / 1024
         total_with_memtrack_mb = total_with_memtrack_kb / 1024
         native_heap_mb = effective_native_heap_kb / 1024
@@ -333,7 +336,7 @@ class MemoryAnalyzer:
             'native_heap_mb': round(effective_native_heap_kb / 1024, 2),
             'dalvik_runtime_mb': round(smaps_metrics['dalvik_heap_kb'] / 1024, 2),
             'native_code_mb': round(smaps_metrics['native_code_kb'] / 1024, 2),
-            'graphics_mb': round((smaps_metrics['graphics_smaps_total_kb'] + memtrack_total_kb) / 1024, 2),
+            'graphics_mb': round((self._graphics_total_kb(smaps_metrics)) / 1024, 2),
             'memtrack_mb': round(memtrack_total_kb / 1024, 2),
         }
 
@@ -345,7 +348,7 @@ class MemoryAnalyzer:
             'legacy_native_mb': round(smaps_metrics['legacy_native_kb'] / 1024, 2),
             'native_code_mb': round(smaps_metrics['native_code_kb'] / 1024, 2),
             'gfx_dev_mb': round(smaps_metrics['gfx_dev_kb'] / 1024, 2),
-            'graphics_mb': round((smaps_metrics['graphics_smaps_total_kb'] + memtrack_total_kb) / 1024, 2),
+            'graphics_mb': round((self._graphics_total_kb(smaps_metrics)) / 1024, 2),
             'gl_mb': round(smaps_metrics['gl_kb'] / 1024, 2),
             'dmabuf_mb': round(smaps_metrics['dmabuf_kb'] / 1024, 2),
             'memtrack_mb': round(memtrack_total_kb / 1024, 2),
@@ -443,7 +446,7 @@ class MemoryAnalyzer:
                 })
             
             # 检查图形内存
-            graphics_mb = (smaps_metrics['graphics_smaps_total_kb'] + memtrack_total_kb) / 1024
+            graphics_mb = (self._graphics_total_kb(smaps_metrics)) / 1024
             if graphics_mb > 30:
                 recommendations.append({
                     'type': 'INFO',
@@ -507,7 +510,7 @@ class MemoryAnalyzer:
                 'message': f'Native堆内存使用较高 ({native_heap_mb:.1f}MB)'
             })
 
-        graphics_mb = (smaps_metrics['graphics_smaps_total_kb'] + memtrack_total_kb) / 1024
+        graphics_mb = (self._graphics_total_kb(smaps_metrics)) / 1024
         if graphics_mb > 30:
             recommendations.append({
                 'type': 'INFO',
@@ -765,9 +768,9 @@ def main():
     if args.hprof:
         if not os.path.exists(args.hprof):
             print(f"错误: HPROF文件不存在: {args.hprof}")
-            return
+            sys.exit(1)
         if not analyzer.analyze_hprof(args.hprof):
-            return
+            sys.exit(1)
     
     # 分析SMAPS文件
     smaps_file = None
@@ -775,7 +778,7 @@ def main():
     if args.smaps:
         if not os.path.exists(args.smaps):
             print(f"错误: SMAPS文件不存在: {args.smaps}")
-            return
+            sys.exit(1)
         smaps_file = args.smaps
     elif args.pid:
         # 通过PID获取smaps
@@ -788,7 +791,7 @@ def main():
 
             if not smaps_content:
                 print(f"✗ 获取smaps数据失败: {smaps_error or '无详细错误信息'}")
-                return
+                sys.exit(1)
 
             with open(smaps_file, 'w', encoding='utf-8') as f:
                 f.write(smaps_content)
@@ -796,7 +799,7 @@ def main():
 
             # 在PID模式下自动尝试获取meminfo（失败不阻断）
             auto_meminfo_file = f"{pid}_meminfo_file.txt"
-            meminfo_cmd = ['adb', 'shell', 'dumpsys', 'meminfo', '-d', str(pid)]
+            meminfo_cmd = [find_adb(), 'shell', 'dumpsys', 'meminfo', '-d', str(pid)]
             print(f"尝试获取进程 {pid} 的meminfo数据...")
             meminfo_result = subprocess.run(meminfo_cmd, capture_output=True, text=True)
             if meminfo_result.returncode == 0 and meminfo_result.stdout.strip():
@@ -810,23 +813,23 @@ def main():
                 
         except ValueError:
             print("错误: 请提供有效的PID")
-            return
+            sys.exit(1)
         except Exception as e:
             print(f"获取smaps数据时出错: {e}")
-            return
+            sys.exit(1)
     
     if smaps_file:
         if not analyzer.analyze_smaps(smaps_file):
-            return
+            sys.exit(1)
 
     meminfo_file = args.meminfo if args.meminfo else auto_meminfo_file
     if meminfo_file:
         if not os.path.exists(meminfo_file):
             print(f"错误: meminfo文件不存在: {meminfo_file}")
-            return
+            sys.exit(1)
         if not analyzer.analyze_meminfo(meminfo_file):
             if args.meminfo:
-                return
+                sys.exit(1)
             print("⚠️ 自动获取的meminfo文件解析失败，将继续使用现有数据生成报告")
     
     # 生成综合分析

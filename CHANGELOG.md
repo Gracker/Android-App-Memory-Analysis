@@ -1,6 +1,17 @@
 # Changelog
 
-## Unreleased
+## v1.4.0 - 2026-12-03
+
+### Capture and analysis
+
+- Bind live captures to an ADB transport and selected process. Use the host SDK, optional --serial/--pid, run-as for debuggable processes, and a unique directory for every capture.
+- Collect per-process DMA-BUF references and system-wide inventories independently. Read sysfs-based dmabuf_dump totals on supported devices, alongside legacy debugfs. Summarize exporters, renderer GPU usage, purgeable caches, allocator estimates and imported gralloc sizes.
+- Report observed smaps page counters, per-field VMA coverage, and kernel page size distributions. Compare matched page and graphics observations across two captures.
+- Native allocation sizes and resident PSS have separate accounting domains. Legacy coverage percentages and untracked bytes now return null. The obsolete --threshold-native-untracked option reports that it cannot be evaluated.
+- Evidence Skill runtime 1.3.0 recognizes per-process DMA-BUF and graphics measurements. The AI envelope remains at schema 1.2.
+- Support length-delimited HPROF extensions found on an Android 17 Pixel and reject incomplete heap segments.
+- Fix Python 3.8 Perfetto helper compatibility and record the configured data sources. Include the previously merged HPROF strong-reference and Markdown report fixes.
+
 
 ### Added
 - Added a shared meminfo-first accounting ledger for panorama, enhanced combined analysis, and AI contexts. It preserves every meminfo main/Dalvik-detail row and attaches same-category smaps PSS, SwapPss, allocator subtype, mappings, and an explicit total-reconciliation formula.

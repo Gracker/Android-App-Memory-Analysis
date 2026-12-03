@@ -176,6 +176,8 @@ class MeminfoParser:
 
     def parse(self) -> MeminfoData:
         """解析 meminfo 内容"""
+        if len(re.findall(r'MEMINFO in pid \d+ \[', self.content, re.I)) > 1:
+            raise ValueError("Multiple processes in meminfo; collect dumpsys meminfo -d <pid>")
         self._parse_header()
         self._parse_memory_table()
         self._parse_app_summary()
@@ -193,7 +195,7 @@ class MeminfoParser:
             self.data.realtime = int(m.group(2))
 
         # ** MEMINFO in pid 2137 [com.android.systemui] **
-        m = re.search(r'MEMINFO in pid (\d+) \[([^\]]+)\]', self.content)
+        m = re.search(r'MEMINFO in pid (\d+) \[([^\]]+)\]', self.content, re.I)
         if m:
             self.data.pid = int(m.group(1))
             self.data.package_name = m.group(2)
@@ -346,26 +348,17 @@ class MeminfoParser:
     def _parse_app_summary(self):
         """解析 App Summary 部分"""
         # Java Heap:    32532                          71748
-        patterns = [
-            (r'Java Heap:\s*(\d+)\s+(\d+)', 'java_heap'),
-            (r'Native Heap:\s*(\d+)\s+(\d+)', 'native_heap'),
-            (r'Code:\s*(\d+)\s+(\d+)', 'code'),
-            (r'Stack:\s*(\d+)\s+(\d+)', 'stack'),
-            (r'Graphics:\s*(\d+)\s+(\d+)', 'graphics'),
-            (r'Private Other:\s*(\d+)', 'private_other'),
-            (r'System:\s*(\d+)', 'system'),
-        ]
-
-        for pattern, attr in patterns:
-            m = re.search(pattern, self.content)
-            if m:
-                if attr == 'private_other':
-                    self.data.private_other = int(m.group(1))
-                elif attr == 'system':
-                    self.data.system = int(m.group(1))
-                else:
-                    setattr(self.data, f'{attr}_pss', int(m.group(1)))
-                    setattr(self.data, f'{attr}_rss', int(m.group(2)))
+        for label in ('Java Heap', 'Native Heap', 'Code', 'Stack', 'Graphics', 'Private Other', 'System'):
+            match = re.search(r'(?m)^[ \t]*' + label + r':[ \t]*(\d+)(?:[ \t]+(\d+))?', self.content)
+            if not match:
+                continue
+            attr = label.lower().replace(' ', '_')
+            if attr in ('private_other', 'system'):
+                setattr(self.data, attr, int(match.group(1)))
+            else:
+                setattr(self.data, attr + '_pss', int(match.group(1)))
+                if match.group(2) is not None:
+                    setattr(self.data, attr + '_rss', int(match.group(2)))
 
     def _parse_objects(self):
         """解析 Objects 部分"""
